@@ -35,6 +35,7 @@ pub struct NetPublicIpState {
     pub icon: String,
     pub url: String,
     pub interval: u64,
+    pub known_ips: HashMap<String, String>,
 }
 
 impl Default for NetPublicIpState {
@@ -44,6 +45,7 @@ impl Default for NetPublicIpState {
             icon: "📍︎".to_string(),
             url: "https://ip.me/".to_string(),
             interval: 300,
+            known_ips: HashMap::new(),
         }
     }
 }
@@ -93,7 +95,7 @@ fn public_ip_view<'a>(
         )
         .padding(cfg_override.icon_margin.unwrap_or(config.icon_margin)),
         iced::widget::container(
-            text!("{}", &state.ip)
+            text!("{}", state.known_ips.get(&state.ip).unwrap_or(&state.ip))
                 .fill(anchor)
                 .size(cfg_override.font_size.unwrap_or(config.font_size))
                 .color(cfg_override.text_color.unwrap_or(config.text_color))
@@ -134,6 +136,14 @@ fn read_public_ip_config(
     {
         state.interval = parsed;
     }
+    state.known_ips = config
+        .iter()
+        .filter_map(|(key, val)| {
+            let ip = key.strip_prefix("known_ip.")?;
+            let name = val.clone()?;
+            Some((ip.to_string(), name))
+        })
+        .collect();
 }
 
 async fn get_public_ip_config(sender: &mut Sender<Message>) -> (u64, String) {
