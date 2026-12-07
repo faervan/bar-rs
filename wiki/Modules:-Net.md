@@ -23,8 +23,16 @@ Shows your public IP address. The module fetches the public IP on start and then
 The module has its own independent subscription that fetches the public IP address at the configured interval.
 
 You can override the default settings defined in [Module Styling](./Modules.md) by setting them in this section: `module:net.public_ip`.
-| Option   | Description                                                              | Data type | Default        |
-| -------- | ------------------------------------------------------------------------ | --------- | -------------- |
-| icon     | the icon to use                                                          | String    | 📍︎             |
-| interval | seconds between public IP fetches                                        | Integer   | 300            |
-| url      | URL to fetch public IP from; the response body must be a bare IP address | String    | https://ip.me/ |
+| Option              | Description                                                                                | Data type | Default        |
+|---------------------|--------------------------------------------------------------------------------------------|-----------|----------------|
+| icon                | the icon to use                                                                            | String    | 📍︎             |
+| interval            | seconds between public IP fetches                                                          | Integer   | 300            |
+| url                 | URL to fetch public IP from; the response body must be a bare IP address                   | String    | https://ip.me/ |
+| known_ip.&lt;ip&gt; | one key per known public IP; the value is the name shown instead of the IP when it matches | String    | none           |
+
+**Example:**
+```ini
+[module:net.public_ip]
+known_ip.203.0.113.25 = Home
+known_ip.198.51.100.7 = Office
+```
