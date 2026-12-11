@@ -50,6 +50,16 @@ impl Default for NetPublicIpState {
     }
 }
 
+impl NetPublicIpState {
+    /// Show known name for the current IP or the raw IP
+    pub fn display_name(&self) -> &str {
+        match self.known_ips.get(&self.ip) {
+            Some(name) => name.as_str(),
+            None => self.ip.as_str(),
+        }
+    }
+}
+
 fn net_view<'a>(
     state: &'a NetState,
     cfg_override: &ModuleConfigOverride,
@@ -95,7 +105,7 @@ fn public_ip_view<'a>(
         )
         .padding(cfg_override.icon_margin.unwrap_or(config.icon_margin)),
         iced::widget::container(
-            text!("{}", state.known_ips.get(&state.ip).unwrap_or(&state.ip))
+            text!("{}", state.display_name())
                 .fill(anchor)
                 .size(cfg_override.font_size.unwrap_or(config.font_size))
                 .color(cfg_override.text_color.unwrap_or(config.text_color))
@@ -118,6 +128,30 @@ fn read_config(
         .unwrap_or_else(|| state.icon.clone());
 }
 
+/// Parse `/etc/hosts` file into a map of IP -> hostname (last if more than 1).
+fn parse_hosts(content: &str) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for line in content.lines() {
+        // Skip comments and blank lines.
+        let line = line.split('#').next().unwrap_or_default();
+        let mut fields = line.split_whitespace();
+        let Some(ip) = fields.next() else {
+            continue;
+        };
+        // An IP may carry several names; keep only the last one.
+        if let Some(last_name) = fields.last() {
+            map.insert(ip.to_string(), last_name.to_string());
+        }
+    }
+    map
+}
+
+fn read_hosts_file() -> HashMap<String, String> {
+    std::fs::read_to_string("/etc/hosts")
+        .map(|content| parse_hosts(&content))
+        .unwrap_or_default()
+}
+
 fn read_public_ip_config(
     state: &mut NetPublicIpState,
     cfg_override: &mut ModuleConfigOverride,
@@ -136,14 +170,15 @@ fn read_public_ip_config(
     {
         state.interval = parsed;
     }
-    state.known_ips = config
-        .iter()
-        .filter_map(|(key, val)| {
-            let ip = key.strip_prefix("known_ip.")?;
-            let name = val.clone()?;
-            Some((ip.to_string(), name))
-        })
-        .collect();
+    let mut known_ips = read_hosts_file();
+    for (key, val) in config {
+        if let Some(ip) = key.strip_prefix("known_ip.")
+            && let Some(name) = val
+        {
+            known_ips.insert(ip.to_string(), name.clone());
+        }
+    }
+    state.known_ips = known_ips;
 }
 
 async fn get_public_ip_config(sender: &mut Sender<Message>) -> (u64, String) {
@@ -350,4 +385,73 @@ impl Module for NetPublicIpMod {
     }
 
     impl_on_click!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NetPublicIpState, parse_hosts};
+
+    #[test]
+    fn parses_ip_hostname_pairs() {
+        let map = parse_hosts(
+            "\
+127.0.0.1 localhost
+::1 localhost
+203.0.113.25 office.example.com
+",
+        );
+        assert_eq!(map.get("127.0.0.1"), Some(&"localhost".to_string()));
+        assert_eq!(map.get("::1"), Some(&"localhost".to_string()));
+        assert_eq!(
+            map.get("203.0.113.25"),
+            Some(&"office.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn skips_comments_and_blank_lines() {
+        let map = parse_hosts(
+            "\
+# a comment line
+
+198.51.100.7 lab # inline comment
+",
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("198.51.100.7"), Some(&"lab".to_string()));
+    }
+
+    #[test]
+    fn keeps_only_the_last_name_when_an_ip_has_several() {
+        let map = parse_hosts(
+            "\
+203.0.113.25 primary.example.com alias.example.com
+203.0.113.25 second.example.com last.example.com
+",
+        );
+        assert_eq!(
+            map.get("203.0.113.25"),
+            Some(&"last.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_input_yields_empty_map() {
+        assert!(parse_hosts("").is_empty());
+    }
+
+    #[test]
+    fn unknown_ips_show_the_raw_ip() {
+        let mut state = NetPublicIpState::default();
+        state
+            .known_ips
+            .insert("1.1.1.1".to_string(), "one.example.com".to_string());
+
+        state.ip = "1.1.1.1".to_string();
+        assert_eq!(state.display_name(), "one.example.com");
+
+        // An IP without a known name shows the raw IP.
+        state.ip = "2.2.2.2".to_string();
+        assert_eq!(state.display_name(), "2.2.2.2");
+    }
 }
