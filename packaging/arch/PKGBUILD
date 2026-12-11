@@ -1,4 +1,4 @@
-# Maintainer: faervan <faervan@proton.me>
+# Maintainer: faervan <stk@faervan.space>
 pkgname=bar-rs-git
 _pkgdir=bar-rs-src
 pkgver=0.1.0.41.3beb386
