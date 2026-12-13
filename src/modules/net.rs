@@ -14,6 +14,7 @@ use crate::{
     config::{
         anchor::BarAnchor,
         module_config::{LocalModuleConfig, ModuleConfigOverride},
+        parse::StringExt,
     },
     fill::FillExt,
     impl_on_click, impl_wrapper,
@@ -170,7 +171,15 @@ fn read_public_ip_config(
     {
         state.interval = parsed;
     }
-    let mut known_ips = read_hosts_file();
+    let read_etc_hosts = config
+        .get("read_hosts")
+        .and_then(|v| v.into_bool())
+        .unwrap_or(true);
+    let mut known_ips = if read_etc_hosts {
+        read_hosts_file()
+    } else {
+        HashMap::new()
+    };
     for (key, val) in config {
         if let Some(ip) = key.strip_prefix("known_ip.")
             && let Some(name) = val
