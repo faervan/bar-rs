@@ -28,9 +28,10 @@ You can override the default settings defined in [Module Styling](./Modules.md) 
 | icon                     | the icon to use                                                                            | String    | 📍︎             |
 | interval                 | seconds between public IP fetches                                                          | Integer   | 300            |
 | url                      | URL to fetch public IP from; the response body must be a bare IP address                   | String    | https://ip.me/ |
+| read_hosts               | whether names are looked up from `/etc/hosts`                                              | Boolean   | true           |
 | `[.known_ip]` subsection | one key per known public IP; the value is the name shown instead of the IP when it matches | String    | none           |
 
-In addition to the `[.known_ip]` config keys, names are also looked up from `/etc/hosts`: when the fetched IP has an entry there, its hostname is shown instead of the raw IP. When an IP maps to more than one name (several hostnames on one line, or the same IP on several lines), only the last one is used. Config entries take precedence over `/etc/hosts` entries for the same IP.
+In addition to the `[.known_ip]` config keys, names are also looked up from `/etc/hosts` (set `read_hosts = false` to skip it): when the fetched IP has an entry there, its hostname is shown instead of the raw IP. When an IP maps to more than one name (several hostnames on one line, or the same IP on several lines), only the last one is used. Config entries take precedence over `/etc/hosts` entries for the same IP.
 
 **Example:**
 ```ini
