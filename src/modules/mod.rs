@@ -24,6 +24,7 @@ use memory::MemoryMod;
 use net::{NetDownloadMod, NetPublicIpMod, NetUploadMod};
 use niri::{NiriWindowMod, NiriWorkspaceMod};
 use time::TimeMod;
+use tray::TrayMod;
 use volume::VolumeMod;
 use wayfire::{WayfireWindowMod, WayfireWorkspaceMod};
 
@@ -47,6 +48,7 @@ pub mod memory;
 pub mod net;
 pub mod niri;
 pub mod time;
+pub mod tray;
 pub mod volume;
 pub mod wayfire;
 
@@ -224,6 +226,7 @@ pub fn register_modules(registry: &mut Registry) {
     registry.register_module::<DateMod>();
     registry.register_module::<TimeMod>();
     registry.register_module::<DiskUsageMod>();
+    registry.register_module::<TrayMod>();
     registry.register_module::<HyprWindowMod>();
     registry.register_module::<HyprWorkspaceMod>();
     registry.register_module::<WayfireWorkspaceMod>();

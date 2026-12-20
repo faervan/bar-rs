@@ -521,6 +521,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smithay-client-toolkit",
+ "system-tray",
  "tokio",
  "udev",
  "wayfire-rs",
@@ -4806,6 +4807,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-tray"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab761caca0fb6cb7c57e09df241eb26ea8cdc63df88f1badca4818494f74d55f"
+dependencies = [
+ "cfg-if",
+ "futures-lite",
+ "serde",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4974,6 +4990,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -6489,6 +6506,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",
