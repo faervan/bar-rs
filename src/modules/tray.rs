@@ -3,8 +3,11 @@ use std::collections::HashMap;
 use bar_rs_derive::Builder;
 use handlebars::Handlebars;
 use iced::widget::{container, image, row, text};
-use iced::{Element, Subscription, widget::button::Style};
-use system_tray::item::Status;
+use iced::{Element, Subscription, futures::SinkExt, stream, widget::button::Style};
+use iced::futures::channel::mpsc::Sender;
+use system_tray::client::{Client, Event, UpdateEvent};
+use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::button::button;
 use crate::fill::FillExt;
@@ -23,6 +26,35 @@ use super::Module;
 /// Placeholder glyph rendered for tray items whose icon can't be displayed.
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
 
+/// Convert an SNI `IconPixmap` pixel buffer from ARGB32 (network byte order,
+/// `[A, R, G, B]` per pixel) into the RGBA8 (`[R, G, B, A]`) layout expected by
+/// [`image::Handle::from_rgba`].
+fn argb32_to_rgba(pixels: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for px in pixels.chunks_exact(4) {
+        // px == [A, R, G, B]; emit [R, G, B, A].
+        rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
+    }
+    rgba
+}
+
+/// Build an [`image::Handle`] from an SNI icon pixmap, using the first
+/// resolution offered. Returns `None` when no pixmap is available.
+///
+/// Theme-name (`icon_name`) icons are not resolved here; that is deferred to the
+/// icon-rendering pass (design point 3).
+fn pixmap_to_handle(pixmaps: Option<&[IconPixmap]>) -> Option<image::Handle> {
+    let pixmap = pixmaps?.first()?;
+    if pixmap.width <= 0 || pixmap.height <= 0 {
+        return None;
+    }
+    Some(image::Handle::from_rgba(
+        pixmap.width as u32,
+        pixmap.height as u32,
+        argb32_to_rgba(&pixmap.pixels),
+    ))
+}
+
 /// One tray icon rendered by [`TrayMod`].
 #[derive(Clone, Debug)]
 struct TrayItem {
@@ -32,6 +64,34 @@ struct TrayItem {
     icon: Option<image::Handle>,
     status: Status,
     menu: Option<String>,
+}
+
+impl TrayItem {
+    /// Build a tray item from an SNI `StatusNotifierItem`.
+    fn from_notifier(dest: String, item: &StatusNotifierItem) -> Self {
+        Self {
+            dest,
+            title: item.title.clone().unwrap_or_default(),
+            icon: pixmap_to_handle(item.icon_pixmap.as_deref()),
+            status: item.status,
+            menu: item.menu.clone(),
+        }
+    }
+
+    /// Apply an SNI update event to this item in place.
+    fn apply_update(&mut self, update: UpdateEvent) {
+        match update {
+            UpdateEvent::Icon { icon_pixmap, .. } => {
+                self.icon = pixmap_to_handle(icon_pixmap.as_deref());
+            }
+            UpdateEvent::Status(status) => self.status = status,
+            UpdateEvent::Title(title) => self.title = title.unwrap_or_default(),
+            // `Tooltip`, `AttentionIcon` and `OverlayIcon` have no corresponding
+            // field yet, and `Menu`/`MenuDiff`/`MenuConnect` are stored for the
+            // DBusMenu popup phase (design point 6).
+            _ => {}
+        }
+    }
 }
 
 /// A single bar module rendering a row of StatusNotifierItem icons.
@@ -59,6 +119,29 @@ impl TrayMod {
         button(container(icon).padding(padding))
             .style(|_, _| Style::default())
             .into()
+    }
+
+    /// Fold one SNI event into the rendered item list.
+    fn apply_event(&mut self, event: Event) {
+        match event {
+            // Upsert by bus name so a re-registered item (or a duplicate Add racing
+            // the seed snapshot) never produces a second row.
+            Event::Add(dest, item) => {
+                let tray_item = TrayItem::from_notifier(dest, &item);
+                match self.items.iter_mut().find(|i| i.dest == tray_item.dest) {
+                    Some(existing) => *existing = tray_item,
+                    None => self.items.push(tray_item),
+                }
+            }
+            Event::Update(dest, update) => {
+                if let Some(item) = self.items.iter_mut().find(|i| i.dest == dest) {
+                    item.apply_update(update);
+                }
+            }
+            Event::Remove(dest) => {
+                self.items.retain(|i| i.dest != dest);
+            }
+        }
     }
 }
 
