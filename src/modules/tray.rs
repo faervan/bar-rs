@@ -225,6 +225,9 @@ fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Opti
 struct TrayItem {
     /// Bus name of the item's owner, used to activate it.
     dest: String,
+    /// SNI `Id`: application-chosen, consistent between sessions. What the
+    /// `filter`/`ignore` config keys match on.
+    id: String,
     title: String,
     icon: Option<IconSource>,
     /// The item's `IconThemePath`, kept so `icon_name` can be re-resolved on
@@ -239,6 +242,7 @@ impl TrayItem {
     fn from_notifier(dest: String, item: &StatusNotifierItem) -> Self {
         Self {
             dest,
+            id: item.id.clone(),
             title: item.title.clone().unwrap_or_default(),
             icon: item_icon(item),
             theme_path: item.icon_theme_path.clone(),
@@ -291,7 +295,7 @@ fn item_icon_from(
         .or_else(|| resolve_theme_icon(icon_name, theme_path))
 }
 
-/// Build the SNI activation request for a left/right click 
+/// Build the SNI activation request for a left/right click
 fn activate_request(dest: &str, secondary: bool, x: i32, y: i32) -> ActivateRequest {
     if secondary {
         ActivateRequest::Secondary {
@@ -342,6 +346,24 @@ pub struct TrayMod {
     cfg_override: ModuleConfigOverride,
     /// Queues click activation requests
     activate_tx: Option<mpsc::Sender<ActivateRequest>>,
+    /// SNI ids shown when `filter` is set; empty shows all.
+    filter: Vec<String>,
+    /// SNI ids hidden by `ignore`.
+    ignore: Vec<String>,
+}
+
+/// Split a comma-separated config value into trimmed, non-empty entries.
+fn parse_id_list(value: Option<&String>) -> Vec<String> {
+    value
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl TrayMod {
@@ -375,6 +397,16 @@ impl TrayMod {
                 activate_message(dest_right.clone(), true, x, y)
             })
             .into()
+    }
+
+    /// The items to render: `ignore` hides listed SNI ids, `filter` (when
+    /// set) shows only listed ones.
+    fn visible_items(&self) -> Vec<&TrayItem> {
+        self.items
+            .iter()
+            .filter(|item| !self.ignore.contains(&item.id))
+            .filter(|item| self.filter.is_empty() || self.filter.contains(&item.id))
+            .collect()
     }
 
     /// Fold one SNI event into the rendered item list.
@@ -413,12 +445,12 @@ impl Module for TrayMod {
         anchor: &BarAnchor,
         _handlebars: &Handlebars,
     ) -> Element<'_, Message> {
-        if self.items.is_empty() {
+        let items = self.visible_items();
+        if items.is_empty() {
             return container(text("")).into();
         }
 
-        let content: Vec<Element<'_, Message>> = self
-            .items
+        let content: Vec<Element<'_, Message>> = items
             .iter()
             .map(|item| self.render_item(item, config))
             .collect();
@@ -440,6 +472,8 @@ impl Module for TrayMod {
         _templates: &mut Handlebars,
     ) {
         self.cfg_override = config.into();
+        self.filter = parse_id_list(self.cfg_override.filter.as_ref());
+        self.ignore = parse_id_list(self.cfg_override.ignore.as_ref());
     }
 
     fn subscription(&self) -> Option<Subscription<Message>> {
@@ -548,6 +582,56 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(ACTIVATE_QUEUE);
         tx.try_send(activate_request("foo", false, 0, 0)).unwrap();
         assert!(matches!(rx.try_recv(), Ok(ActivateRequest::Default { .. })));
+    }
+
+    fn tray_item(id: &str) -> TrayItem {
+        TrayItem {
+            dest: format!(":1.{id}"),
+            id: id.to_string(),
+            title: String::new(),
+            icon: None,
+            theme_path: None,
+            status: Status::default(),
+            menu: None,
+        }
+    }
+
+    fn visible_ids(tray: &TrayMod) -> Vec<&str> {
+        tray.visible_items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn parse_id_list_splits_comma_separated_values() {
+        assert_eq!(
+            parse_id_list(Some(&"a, b,,  c".to_string())),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert!(parse_id_list(None).is_empty());
+        assert!(parse_id_list(Some(&" , ".to_string())).is_empty());
+    }
+
+    #[test]
+    fn filter_ignore_arranges_items() {
+        let mut tray = TrayMod::default();
+        tray.items = vec![tray_item("a"), tray_item("b"), tray_item("c")];
+
+        // No config: everything shows, in registration order.
+        assert_eq!(visible_ids(&tray), ["a", "b", "c"]);
+
+        // `ignore` hides listed ids.
+        tray.ignore = vec!["b".into()];
+        assert_eq!(visible_ids(&tray), ["a", "c"]);
+
+        // `filter` shows only listed ids.
+        tray.filter = vec!["a".into(), "c".into()];
+        assert_eq!(visible_ids(&tray), ["a", "c"]);
+
+        // `ignore` wins over `filter`.
+        tray.ignore = vec!["a".into()];
+        assert_eq!(visible_ids(&tray), ["c"]);
     }
 
     #[test]
