@@ -63,6 +63,7 @@ where
 {
     content: Element<'a, Message, Theme, Renderer>,
     on_press: Option<ButtonEventHandler<'a, Message>>,
+    on_right_press: Option<ButtonEventHandler<'a, Message>>,
     id: Id,
     width: Length,
     height: Length,
@@ -87,6 +88,7 @@ where
             content,
             id: Id::unique(),
             on_press: None,
+            on_right_press: None,
             width: size.width.fluid(),
             height: size.height.fluid(),
             padding: DEFAULT_PADDING,
@@ -195,6 +197,33 @@ where
         self
     }
 
+    /// Sets the message that will be produced when the [`Button`] is pressed
+    /// with the right mouse button.
+    ///
+    /// bar-rs addition (not in upstream iced): the vendored button only fires
+    /// `on_press` for the left button; tray icons need a distinct right-click
+    /// action (SNI secondary activation).
+    pub fn on_right_press(mut self, on_right_press: Message) -> Self {
+        self.on_right_press = Some(ButtonEventHandler::Direct(on_right_press));
+        self
+    }
+
+    /// Determines the right-click action of the [`Button`] using a closure
+    pub fn on_right_press_with_context<F>(mut self, f: F) -> Self
+    where
+        F: Fn(
+                &iced::Event,
+                iced::core::Layout,
+                iced::mouse::Cursor,
+                &mut dyn iced::core::Clipboard,
+                &Rectangle,
+            ) -> Message
+            + 'a,
+    {
+        self.on_right_press = Some(ButtonEventHandler::F(Box::new(f)));
+        self
+    }
+
     /// Sets whether the contents of the [`Button`] should be clipped on
     /// overflow.
     pub fn clip(mut self, clip: bool) -> Self {
@@ -223,6 +252,7 @@ where
 struct State {
     is_hovered: bool,
     is_pressed: bool,
+    is_right_pressed: bool,
     is_focused: bool,
 }
 
@@ -357,6 +387,39 @@ where
                     }
                 }
             }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                if self.on_right_press.is_some() =>
+            {
+                let bounds = layout.bounds();
+
+                if cursor.is_over(bounds) {
+                    let state = tree.state.downcast_mut::<State>();
+
+                    state.is_right_pressed = true;
+
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)) => {
+                if let Some(on_right_press) = &self.on_right_press {
+                    let state = tree.state.downcast_mut::<State>();
+
+                    if state.is_right_pressed {
+                        state.is_right_pressed = false;
+
+                        let bounds = layout.bounds();
+
+                        if cursor.is_over(bounds)
+                            && let Some(message) =
+                                on_right_press.get(event, layout, cursor, clipboard, viewport)
+                        {
+                            shell.publish(message);
+                        }
+
+                        shell.capture_event();
+                    }
+                }
+            }
             Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
                 if let Some(on_press) = self.on_press.as_ref() {
                     let state = tree.state.downcast_mut::<State>();
@@ -377,11 +440,12 @@ where
                 let state = tree.state.downcast_mut::<State>();
                 state.is_hovered = false;
                 state.is_pressed = false;
+                state.is_right_pressed = false;
             }
             _ => {}
         }
 
-        let current_status = if self.on_press.is_none() {
+        let current_status = if self.on_press.is_none() && self.on_right_press.is_none() {
             Status::Disabled
         } else if cursor.is_over(layout.bounds()) {
             let state = tree.state.downcast_ref::<State>();
@@ -465,7 +529,7 @@ where
     ) -> mouse::Interaction {
         let is_mouse_over = cursor.is_over(layout.bounds());
 
-        if is_mouse_over && self.on_press.is_some() {
+        if is_mouse_over && (self.on_press.is_some() || self.on_right_press.is_some()) {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::default()
