@@ -2,12 +2,13 @@ use std::collections::HashMap;
 
 use bar_rs_derive::Builder;
 use handlebars::Handlebars;
+use iced::futures::channel::mpsc::Sender;
 use iced::widget::{container, image, row, text};
 use iced::{Element, Subscription, futures::SinkExt, stream, widget::button::Style};
-use iced::futures::channel::mpsc::Sender;
 use system_tray::client::{Client, Event, UpdateEvent};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
-use tokio::sync::broadcast::error::RecvError;
+use system_tray::menu::{MenuItem, MenuType, ToggleState, ToggleType, TrayMenu};
+use tokio::sync::{OnceCell, broadcast::error::RecvError, mpsc};
 
 use crate::button::button;
 use crate::fill::FillExt;
@@ -25,6 +26,25 @@ use super::Module;
 
 /// Placeholder glyph rendered for tray items whose icon can't be displayed.
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
+
+/// Trailing hint on menu items that carry a submenu (`nf-fa-caret-right`,
+/// the ▸ triangle). The popup renders the top level only, so the hint is
+/// informational.
+const SUBMENU_HINT: &str = "\u{f0da}";
+
+/// Capacity of the queue holding client-bound requests (activations, menu
+/// opens) until the tray subscription task drains them (see
+/// [`TrayMod::request_tx`]).
+const REQUEST_QUEUE: usize = 8;
+
+/// Default width of the tray DBusMenu popup. Menus are narrower than the
+/// generic popup default (300); overridable via `[module_popup:tray] width`,
+/// as is the height (`[module_popup:tray] height`, which otherwise falls back
+/// to the shared [`PopupConfig`] height).
+const MENU_POPUP_WIDTH: i32 = 250;
+
+/// Process-wide system-tray client, created exactly once.
+static SYSTEM_TRAY_CLIENT: OnceCell<Option<Client>> = OnceCell::const_new();
 
 /// Convert an SNI `IconPixmap` pixel buffer from ARGB32 (network byte order,
 /// `[A, R, G, B]` per pixel) into the RGBA8 (`[R, G, B, A]`) layout expected by
@@ -187,7 +207,73 @@ impl Module for TrayMod {
     }
 
     fn subscription(&self) -> Option<Subscription<Message>> {
-        // TODO(plan point 2): wire up the system-tray client event stream here.
-        None
+        Some(Subscription::run(|| {
+            stream::channel(1, |mut sender: Sender<Message>| async move {
+                let Some(client) = SYSTEM_TRAY_CLIENT
+                    .get_or_init(|| async {
+                        match Client::new().await {
+                            Ok(client) => Some(client),
+                            Err(err) => {
+                                eprintln!("Failed to initialize system-tray client: {err}");
+                                None
+                            }
+                        }
+                    })
+                    .await
+                else {
+                    return;
+                };
+
+                // Subscribe before seeding so no events between registration
+                // and the snapshot are missed.
+                let mut rx = client.subscribe();
+
+                // Seed the item list from the client's current snapshot.
+                // Seeding goes through `apply_event`, whose upsert-by-bus-name
+                // makes a later duplicate `Add` for the same item harmless.
+                let seeded: Vec<Event> = client
+                    .items()
+                    .lock()
+                    .expect("tray snapshot mutex should not be poisoned")
+                    .iter()
+                    .map(|(dest, (item, _menu))| Event::Add(dest.clone(), Box::new(item.clone())))
+                    .collect();
+
+                if sender
+                    .send(Message::update(move |reg| {
+                        let tray = reg.get_module_mut::<TrayMod>();
+                        for event in seeded {
+                            tray.apply_event(event);
+                        }
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                // Fold SNI events into the tray items until the stream is torn
+                // down.
+                loop {
+                    let event = match rx.recv().await {
+                        Ok(event) => event,
+                        // The client (and its bus connection) is gone.
+                        Err(RecvError::Closed) => return,
+                        // Fell behind; later events resync the list.
+                        Err(RecvError::Lagged(_)) => continue,
+                    };
+
+                    if sender
+                        .send(Message::update(move |reg| {
+                            reg.get_module_mut::<TrayMod>().apply_event(event);
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        }))
     }
 }
