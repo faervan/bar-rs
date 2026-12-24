@@ -70,6 +70,7 @@
             cargoArtifacts = craneLib.buildDepsOnly {
               inherit buildInputs src;
             };
+            cargoBuildFlags = [ "--features" "svg" ];
             pname = "${cargoTomlConfig.package.name}";
           };
         in

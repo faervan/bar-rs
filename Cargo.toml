@@ -38,6 +38,11 @@ reqwest = "0.13"
 libc = "0.2"
 bluer = { version = "0.17", features = ["bluetoothd"] }
 
+[features]
+# Renders SVG theme icons (e.g. the 100%-SVG `breeze-dark` theme) via
+# iced's `svg` feature (resvg-backed tiny-skia rendering).
+svg = ["iced/svg"]
+
 [profile.dev.package."*"]
 opt-level = 3
 
