@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use bar_rs_derive::Builder;
 use handlebars::Handlebars;
+use iced::futures::channel::mpsc::Sender;
 use iced::widget::{container, image, row, text};
 use iced::{Element, Subscription, futures::SinkExt, stream, widget::button::Style};
-use iced::futures::channel::mpsc::Sender;
 use system_tray::client::{Client, Event, UpdateEvent};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
 use tokio::sync::broadcast::error::RecvError;
@@ -41,8 +42,9 @@ fn argb32_to_rgba(pixels: &[u8]) -> Vec<u8> {
 /// Build an [`image::Handle`] from an SNI icon pixmap, using the first
 /// resolution offered. Returns `None` when no pixmap is available.
 ///
-/// Theme-name (`icon_name`) icons are not resolved here; that is deferred to the
-/// icon-rendering pass (design point 3).
+/// Theme-name (`icon_name`) icons are resolved separately by
+/// [`resolve_theme_icon`]; callers prefer the pixmap and fall back to the
+/// theme lookup.
 fn pixmap_to_handle(pixmaps: Option<&[IconPixmap]>) -> Option<image::Handle> {
     let pixmap = pixmaps?.first()?;
     if pixmap.width <= 0 || pixmap.height <= 0 {
@@ -55,6 +57,131 @@ fn pixmap_to_handle(pixmaps: Option<&[IconPixmap]>) -> Option<image::Handle> {
     ))
 }
 
+/// `$XDG_DATA_HOME` (defaulting to `~/.local/share`) followed by each entry
+/// of `$XDG_DATA_DIRS` (defaulting to `/usr/local/share:/usr/share`), per
+/// the XDG Base Directory specification.
+fn xdg_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(data_home));
+    } else if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share"));
+    }
+
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    dirs.extend(std::env::split_paths(&data_dirs).filter(|dir| !dir.as_os_str().is_empty()));
+
+    dirs
+}
+
+/// The desktop's GTK icon theme name, read from `gtk-3.0/settings.ini` then
+/// `gtk-4.0/settings.ini` under `$XDG_CONFIG_HOME` (defaulting to `~/.config`).
+fn gtk_icon_theme_name() -> Option<String> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+
+    for version in ["gtk-3.0", "gtk-4.0"] {
+        let Ok(contents) = std::fs::read_to_string(config_home.join(version).join("settings.ini"))
+        else {
+            continue;
+        };
+        for line in contents.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim() == "gtk-icon-theme-name"
+                && !value.trim().is_empty()
+            {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+
+    None
+}
+
+/// Find `<name>.png` under an icon theme root. Searches breadth-first over
+/// category and size subdirectories (bounded depth) so the shallowest match
+/// wins and a huge theme can't stall the lookup.
+fn find_theme_icon(root: &Path, name: &str) -> Option<PathBuf> {
+    let file_name = format!("{name}.png");
+    // Directory depths: theme root (0), category (1), size (2); icon files
+    // live at depth <= 3 under the root.
+    const MAX_DIR_DEPTH: usize = 2;
+
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        let candidate = dir.join(&file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if depth == MAX_DIR_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        subdirs.sort();
+        queue.extend(subdirs.into_iter().map(|path| (path, depth + 1)));
+    }
+
+    None
+}
+
+/// Resolve an SNI `icon_name` to an image via the freedesktop icon theme
+/// lookup: the app-provided `theme_path` first (a directory to search, or
+/// treated as a theme name), then the desktop's GTK theme, then `hicolor`.
+///
+/// Only PNG files are resolved; SVG theme icons are not supported in v1 (the
+/// iced `svg` feature is not enabled).
+fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Option<image::Handle> {
+    let name = icon_name?.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut roots = Vec::new();
+    if let Some(path) = theme_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            roots.push(path);
+        } else {
+            // Some apps put a theme name here instead of a path.
+            roots.extend(
+                xdg_data_dirs()
+                    .into_iter()
+                    .map(|dir| dir.join("icons").join(&path)),
+            );
+        }
+    }
+    if let Some(theme) = gtk_icon_theme_name() {
+        roots.extend(
+            xdg_data_dirs()
+                .into_iter()
+                .map(|dir| dir.join("icons").join(&theme)),
+        );
+    }
+    roots.extend(
+        xdg_data_dirs()
+            .into_iter()
+            .map(|dir| dir.join("icons").join("hicolor")),
+    );
+
+    roots
+        .into_iter()
+        .find_map(|root| find_theme_icon(&root, name))
+        .map(image::Handle::from_path)
+}
+
 /// One tray icon rendered by [`TrayMod`].
 #[derive(Clone, Debug)]
 struct TrayItem {
@@ -62,6 +189,9 @@ struct TrayItem {
     dest: String,
     title: String,
     icon: Option<image::Handle>,
+    /// The item's `IconThemePath`, kept so `icon_name` can be re-resolved on
+    /// [`UpdateEvent::Icon`] updates (which don't carry it).
+    theme_path: Option<String>,
     status: Status,
     menu: Option<String>,
 }
@@ -72,7 +202,8 @@ impl TrayItem {
         Self {
             dest,
             title: item.title.clone().unwrap_or_default(),
-            icon: pixmap_to_handle(item.icon_pixmap.as_deref()),
+            icon: item_icon(item),
+            theme_path: item.icon_theme_path.clone(),
             status: item.status,
             menu: item.menu.clone(),
         }
@@ -81,8 +212,15 @@ impl TrayItem {
     /// Apply an SNI update event to this item in place.
     fn apply_update(&mut self, update: UpdateEvent) {
         match update {
-            UpdateEvent::Icon { icon_pixmap, .. } => {
-                self.icon = pixmap_to_handle(icon_pixmap.as_deref());
+            UpdateEvent::Icon {
+                icon_name,
+                icon_pixmap,
+            } => {
+                self.icon = item_icon_from(
+                    icon_name.as_deref(),
+                    icon_pixmap.as_deref(),
+                    self.theme_path.as_deref(),
+                );
             }
             UpdateEvent::Status(status) => self.status = status,
             UpdateEvent::Title(title) => self.title = title.unwrap_or_default(),
@@ -92,6 +230,25 @@ impl TrayItem {
             _ => {}
         }
     }
+}
+
+/// Resolve the icon for an SNI item: the pixmap takes priority, falling back
+/// to a theme-name lookup (design point 3).
+fn item_icon(item: &StatusNotifierItem) -> Option<image::Handle> {
+    item_icon_from(
+        item.icon_name.as_deref(),
+        item.icon_pixmap.as_deref(),
+        item.icon_theme_path.as_deref(),
+    )
+}
+
+/// Resolve an icon from its individual parts: pixmap first, then theme name.
+fn item_icon_from(
+    icon_name: Option<&str>,
+    icon_pixmap: Option<&[IconPixmap]>,
+    theme_path: Option<&str>,
+) -> Option<image::Handle> {
+    pixmap_to_handle(icon_pixmap).or_else(|| resolve_theme_icon(icon_name, theme_path))
 }
 
 /// A single bar module rendering a row of StatusNotifierItem icons.
@@ -251,5 +408,60 @@ impl Module for TrayMod {
                 }
             })
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_theme_icon_finds_png_in_theme_dirs() {
+        let root = std::env::temp_dir().join(format!("bar-rs-tray-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Fake XDG data dir: <root>/data/icons/<theme>/<category>/<size>/<name>.png
+        let data = root.join("data");
+        let status_icon = data.join("icons/testtheme/status/16");
+        std::fs::create_dir_all(&status_icon).unwrap();
+        std::fs::write(status_icon.join("foo.png"), b"fake png").unwrap();
+        let apps_icon = data.join("icons/hicolor/apps");
+        std::fs::create_dir_all(&apps_icon).unwrap();
+        std::fs::write(apps_icon.join("bar.png"), b"fake png").unwrap();
+
+        // Fake XDG config dir naming the desktop icon theme.
+        let config = root.join("config");
+        std::fs::create_dir_all(config.join("gtk-3.0")).unwrap();
+        std::fs::write(
+            config.join("gtk-3.0/settings.ini"),
+            "[Settings]\ngtk-icon-theme-name=testtheme\n",
+        )
+        .unwrap();
+
+        // An app-provided theme path (a directory) holding its own icon.
+        let app_theme = root.join("app-theme");
+        std::fs::create_dir_all(app_theme.join("places")).unwrap();
+        std::fs::write(app_theme.join("places/baz.png"), b"fake png").unwrap();
+
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &data);
+            std::env::set_var("XDG_CONFIG_HOME", &config);
+        }
+
+        // Resolved via the desktop's GTK theme.
+        assert!(resolve_theme_icon(Some("foo"), None).is_some());
+        // Resolved via the hicolor fallback (the GTK theme has no "bar").
+        assert!(resolve_theme_icon(Some("bar"), None).is_some());
+        // Resolved via an explicit app-provided theme directory.
+        assert!(resolve_theme_icon(Some("baz"), Some(app_theme.to_str().unwrap())).is_some());
+        // Unknown or missing names resolve to nothing.
+        assert!(resolve_theme_icon(Some("nope"), None).is_none());
+        assert!(resolve_theme_icon(None, None).is_none());
+
+        unsafe {
+            std::env::remove_var("XDG_DATA_HOME");
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
