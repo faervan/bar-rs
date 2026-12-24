@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -5,7 +6,9 @@ use bar_rs_derive::Builder;
 use handlebars::Handlebars;
 use iced::futures::channel::mpsc::Sender;
 use iced::widget::{container, image, row, text};
-use iced::{Element, Subscription, futures::SinkExt, mouse, stream, widget::button::Style};
+use iced::{
+    Element, Rectangle, Subscription, futures::SinkExt, mouse, stream, widget::button::Style,
+};
 use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
 use system_tray::data::{BaseMap, apply_menu_diffs};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
@@ -32,9 +35,16 @@ use super::Module;
 /// Placeholder glyph rendered for tray items whose icon can't be displayed.
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
 
-/// Capacity of the queue holding click activation requests until the tray
-/// subscription task drains them (see [`TrayMod::activate_tx`]).
-const ACTIVATE_QUEUE: usize = 8;
+/// Capacity of the queue holding client-bound requests (activations, menu
+/// opens) until the tray subscription task drains them (see
+/// [`TrayMod::request_tx`]).
+const REQUEST_QUEUE: usize = 8;
+
+/// Default width of the tray DBusMenu popup. Menus are narrower than the
+/// generic popup default (300); the height comes from the shared
+/// [`PopupConfig`] (default 300). Both become overridable via
+/// `[module_popup:tray]` once popup config lands.
+const MENU_POPUP_WIDTH: i32 = 250;
 
 /// Convert an SNI `IconPixmap` pixel buffer from ARGB32 (network byte order,
 /// `[A, R, G, B]` per pixel) into the RGBA8 (`[R, G, B, A]`) layout expected by
@@ -338,20 +348,82 @@ fn cursor_xy(cursor: mouse::Cursor) -> (i32, i32) {
         .unwrap_or((0, 0))
 }
 
-/// Message queueing an activation request for the item with bus name `dest`.
-/// Dropped when the tray subscription isn't up (client failed to initialize,
-/// or is being torn down).
-fn activate_message(dest: String, secondary: bool, x: i32, y: i32) -> Message {
+/// A client-bound request queued by the UI and drained by the tray
+/// subscription task, which exclusively owns the `system_tray::Client`.
+///
+/// Click handlers can only `try_send` (no runtime context to await a DBus
+/// call), so everything client-bound funnels through here; the task turns
+/// each request into DBus calls plus — for opening/closing the popup — the
+/// `Message::Popup` toggle that `Bar::update` interprets.
+#[derive(Debug, Clone)]
+enum TrayRequest {
+    /// SNI/DBusMenu activation. `close_popup` carries the close-after-activate
+    /// decision: leaf menu items close the popup on activation, submenu-bearing
+    /// items keep it open (menu-row buttons land with the popup rendering).
+    Activate {
+        request: ActivateRequest,
+        close_popup: bool,
+    },
+    /// Right-click on a menu-bearing tray icon: the task calls DBusMenu
+    /// `AboutToShow(id = 0)`, marks [`TrayMod::menu_popup_dest`], and toggles
+    /// the popup window using `dimension` (computed from the click's layout).
+    OpenMenu {
+        dest: String,
+        menu_path: String,
+        dimension: Rectangle<i32>,
+    },
+}
+
+/// The request a tray-icon right click produces: items exporting a DBusMenu
+/// open the popup (the task fetches the layout via `AboutToShow`), menu-less
+/// items fall back to SNI `Secondary` activation. Left-click always stays
+/// `Default` activation, popup or not.
+fn right_click_request(
+    dest: &str,
+    menu_path: Option<&str>,
+    dimension: Rectangle<i32>,
+    x: i32,
+    y: i32,
+) -> TrayRequest {
+    match menu_path {
+        Some(menu_path) => TrayRequest::OpenMenu {
+            dest: dest.to_string(),
+            menu_path: menu_path.to_string(),
+            dimension,
+        },
+        None => TrayRequest::Activate {
+            request: activate_request(dest, true, x, y),
+            close_popup: false,
+        },
+    }
+}
+
+/// The `Message::Popup` toggle for the tray module's popup window. `main.rs`
+/// keys the toggle off the module `TypeId`: closed → open, open → close
+/// (clicking a different tray icon while a menu is open therefore closes the
+/// popup rather than switching menus). The `dimension` only matters when
+/// opening — it positions the window — so the close-after-activate path passes
+/// a zero rectangle, which the same-`TypeId` close branch ignores.
+fn tray_popup_toggle(dimension: Rectangle<i32>) -> Message {
+    Message::Popup {
+        type_id: TypeId::of::<TrayMod>(),
+        dimension,
+    }
+}
+
+/// Message queueing a client-bound request for the tray subscription task.
+/// Dropped when the subscription isn't up (client failed to initialize, or
+/// is being torn down).
+fn tray_request_message(request: TrayRequest) -> Message {
     Message::action(move |registry| {
-        let request = activate_request(&dest, secondary, x, y);
         let Some(tray) = registry.try_get_module::<TrayMod>() else {
             return;
         };
-        let Some(sender) = &tray.activate_tx else {
+        let Some(sender) = &tray.request_tx else {
             return;
         };
         if sender.try_send(request).is_err() {
-            eprintln!("Failed to queue tray activation request: queue full or closed");
+            eprintln!("Failed to queue tray request: queue full or closed");
         }
     })
 }
@@ -382,8 +454,15 @@ pub struct TrayMod {
     /// Tray icons ordered by bus registration order.
     items: Vec<TrayItem>,
     cfg_override: ModuleConfigOverride,
-    /// Queues click activation requests
-    activate_tx: Option<mpsc::Sender<ActivateRequest>>,
+    /// Queues client-bound requests (activations, menu opens) for the
+    /// subscription task.
+    request_tx: Option<mpsc::Sender<TrayRequest>>,
+    /// Bus name of the item whose DBusMenu the popup window shows; set by the
+    /// subscription task on every [`TrayRequest::OpenMenu`]. Stale-but-harmless
+    /// while the popup is closed: `popup_view` only renders while the window
+    /// exists, and every open is preceded by an `OpenMenu`.
+    #[allow(dead_code)] // read by `popup_view` once menu rendering lands
+    menu_popup_dest: Option<String>,
     /// SNI ids shown when `filter` is set; empty shows all.
     filter: Vec<String>,
     /// SNI ids hidden by `ignore`.
@@ -405,7 +484,13 @@ fn parse_id_list(value: Option<&String>) -> Vec<String> {
 }
 
 impl TrayMod {
-    fn render_item(&self, item: &TrayItem, config: &LocalModuleConfig) -> Element<'_, Message> {
+    fn render_item(
+        &self,
+        item: &TrayItem,
+        config: &LocalModuleConfig,
+        popup_config: &PopupConfig,
+        anchor: &BarAnchor,
+    ) -> Element<'_, Message> {
         let size = self.cfg_override.icon_size.unwrap_or(config.icon_size);
         let padding = self.cfg_override.icon_margin.unwrap_or(config.icon_margin);
 
@@ -424,15 +509,39 @@ impl TrayMod {
 
         let dest_left = item.dest.clone();
         let dest_right = item.dest.clone();
+        let menu_path = item.menu_path.clone();
+        // Captured by value so the click closures borrow nothing.
+        let height = popup_config.height;
+        let anchor = *anchor;
         button(container(icon).padding(padding))
             .style(|_, _| Style::default())
             .on_press_with_context(move |_, _, cursor, _, _| {
                 let (x, y) = cursor_xy(cursor);
-                activate_message(dest_left.clone(), false, x, y)
+                tray_request_message(TrayRequest::Activate {
+                    request: activate_request(&dest_left, false, x, y),
+                    close_popup: false,
+                })
             })
-            .on_right_press_with_context(move |_, _, cursor, _, _| {
+            .on_right_press_with_context(move |event, layout, cursor, clipboard, bounds| {
                 let (x, y) = cursor_xy(cursor);
-                activate_message(dest_right.clone(), true, x, y)
+                // Position the popup exactly like the media/battery popups:
+                // reuse the shared `Message::popup` factory, then lift its
+                // dimension into the request the subscription task turns into
+                // the window toggle.
+                let popup = Message::popup::<TrayMod>(MENU_POPUP_WIDTH, height, &anchor)(
+                    event, layout, cursor, clipboard, bounds,
+                );
+                let dimension = match popup {
+                    Message::Popup { dimension, .. } => dimension,
+                    _ => unreachable!("Message::popup always builds a Popup message"),
+                };
+                tray_request_message(right_click_request(
+                    &dest_right,
+                    menu_path.as_deref(),
+                    dimension,
+                    x,
+                    y,
+                ))
             })
             .into()
     }
@@ -479,7 +588,7 @@ impl Module for TrayMod {
     fn view(
         &self,
         config: &LocalModuleConfig,
-        _popup_config: &PopupConfig,
+        popup_config: &PopupConfig,
         anchor: &BarAnchor,
         _handlebars: &Handlebars,
     ) -> Element<'_, Message> {
@@ -490,7 +599,7 @@ impl Module for TrayMod {
 
         let content: Vec<Element<'_, Message>> = items
             .iter()
-            .map(|item| self.render_item(item, config))
+            .map(|item| self.render_item(item, config, popup_config, anchor))
             .collect();
 
         button(
@@ -527,9 +636,9 @@ impl Module for TrayMod {
 
                 let mut rx = client.subscribe();
 
-                // Click activations are queued by the message handler and
+                // Client-bound requests are queued by the message handler and
                 // drained below — only this task can reach the client.
-                let (activate_tx, mut activate_rx) = mpsc::channel(ACTIVATE_QUEUE);
+                let (request_tx, mut request_rx) = mpsc::channel(REQUEST_QUEUE);
 
                 let seeded = seed_events(
                     &client
@@ -544,7 +653,7 @@ impl Module for TrayMod {
                         for event in seeded {
                             tray.apply_event(event);
                         }
-                        tray.activate_tx = Some(activate_tx);
+                        tray.request_tx = Some(request_tx);
                     }))
                     .await
                     .is_err()
@@ -570,10 +679,62 @@ impl Module for TrayMod {
                             // Fell behind; later events resync the list.
                             Err(RecvError::Lagged(_)) => continue,
                         },
-                        request = activate_rx.recv() => match request {
-                            Some(request) => {
+                        request = request_rx.recv() => match request {
+                            Some(TrayRequest::Activate { request, close_popup }) => {
                                 if let Err(err) = client.activate(request).await {
                                     eprintln!("Failed to activate tray item: {err}");
+                                }
+                                if close_popup {
+                                    // Close-after-activate: toggle the tray
+                                    // popup closed (the same-`TypeId` branch in
+                                    // `Bar::update` ignores the dimension).
+                                    if sender
+                                        .send(tray_popup_toggle(Rectangle {
+                                            x: 0,
+                                            y: 0,
+                                            width: 0,
+                                            height: 0,
+                                        }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            Some(TrayRequest::OpenMenu {
+                                dest,
+                                menu_path,
+                                dimension,
+                            }) => {
+                                // Mark which item's menu the popup should
+                                // render …
+                                let dest_for_state = dest.clone();
+                                if sender
+                                    .send(Message::update(move |reg| {
+                                        reg.get_module_mut::<TrayMod>().menu_popup_dest =
+                                            Some(dest_for_state);
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                // … then toggle the popup window: closed →
+                                // open, open → close (see `tray_popup_toggle`).
+                                if sender.send(tray_popup_toggle(dimension)).await.is_err() {
+                                    return;
+                                }
+                                // DBusMenu spec: ask the app to refresh the
+                                // layout before showing the root menu. The
+                                // returned bool says whether a LayoutChanged
+                                // (and thus a `Menu` event) will follow; the
+                                // crate debounces those, so nothing to act on.
+                                if let Err(err) = client
+                                    .about_to_show_menuitem(dest, menu_path, 0)
+                                    .await
+                                {
+                                    eprintln!("Failed to fetch tray menu layout: {err}");
                                 }
                             }
                             // Every sender is gone: the module state holding
@@ -614,12 +775,93 @@ mod tests {
     }
 
     #[test]
-    fn activate_queue_accepts_requests_without_a_runtime() {
+    fn request_queue_accepts_requests_without_a_runtime() {
         // The message handler queues requests via `try_send`, which must work
         // outside any async runtime context.
-        let (tx, mut rx) = mpsc::channel(ACTIVATE_QUEUE);
-        tx.try_send(activate_request("foo", false, 0, 0)).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(ActivateRequest::Default { .. })));
+        let (tx, mut rx) = mpsc::channel(REQUEST_QUEUE);
+        tx.try_send(TrayRequest::Activate {
+            request: activate_request("foo", false, 0, 0),
+            close_popup: false,
+        })
+        .unwrap();
+        tx.try_send(TrayRequest::OpenMenu {
+            dest: ":1.a".to_string(),
+            menu_path: "/org/dbusmenu".to_string(),
+            dimension: Rectangle {
+                x: 0,
+                y: 0,
+                width: MENU_POPUP_WIDTH,
+                height: 300,
+            },
+        })
+        .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(TrayRequest::Activate { .. })));
+        assert!(matches!(rx.try_recv(), Ok(TrayRequest::OpenMenu { .. })));
+    }
+
+    #[test]
+    fn right_click_request_routes_menus_to_open_menu() {
+        let dimension = Rectangle {
+            x: 1,
+            y: 2,
+            width: MENU_POPUP_WIDTH,
+            height: 300,
+        };
+
+        // Menu-bearing item → OpenMenu carrying the path + dimension.
+        match right_click_request(":1.a", Some("/org/dbusmenu"), dimension, 3, 4) {
+            TrayRequest::OpenMenu {
+                dest,
+                menu_path,
+                dimension: d,
+            } => {
+                assert_eq!(dest, ":1.a");
+                assert_eq!(menu_path, "/org/dbusmenu");
+                assert_eq!(d, dimension);
+            }
+            other => panic!("expected OpenMenu, got {other:?}"),
+        }
+
+        // Menu-less item → Secondary activation, no popup involved.
+        match right_click_request(":1.b", None, dimension, 5, 6) {
+            TrayRequest::Activate {
+                request,
+                close_popup,
+            } => {
+                assert_eq!(
+                    request,
+                    ActivateRequest::Secondary {
+                        address: ":1.b".to_string(),
+                        x: 5,
+                        y: 6,
+                    }
+                );
+                assert!(!close_popup);
+            }
+            other => panic!("expected Secondary activation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tray_popup_toggle_targets_the_tray_module() {
+        // `main.rs` interprets the toggle by TypeId; a mismatch would route the
+        // popup window to the wrong module (and panic in `get_module_by_id`).
+        let dimension = Rectangle {
+            x: 0,
+            y: 0,
+            width: MENU_POPUP_WIDTH,
+            height: 300,
+        };
+        match tray_popup_toggle(dimension) {
+            Message::Popup {
+                type_id,
+                dimension: d,
+            } => {
+                assert_eq!(type_id, TypeId::of::<TrayMod>());
+                assert_eq!(d, dimension);
+            }
+            other => panic!("expected a Popup message, got {other:?}"),
+        }
     }
 
     fn tray_item(id: &str) -> TrayItem {
