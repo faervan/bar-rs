@@ -187,7 +187,69 @@ impl Module for TrayMod {
     }
 
     fn subscription(&self) -> Option<Subscription<Message>> {
-        // TODO(plan point 2): wire up the system-tray client event stream here.
-        None
+        Some(Subscription::run(|| {
+            stream::channel(1, |mut sender: Sender<Message>| async move {
+                // The client owns the session bus connection and the
+                // StatusNotifierWatcher registration; hold it for the lifetime
+                // of the stream — dropping it closes the connection.
+                let client = match Client::new().await {
+                    Ok(client) => client,
+                    Err(err) => {
+                        eprintln!("Failed to initialize system-tray client: {err}");
+                        return;
+                    }
+                };
+
+                // Subscribe before seeding so no events between registration
+                // and the snapshot are missed.
+                let mut rx = client.subscribe();
+
+                // Seed the item list from the client's current snapshot.
+                // Seeding goes through `apply_event`, whose upsert-by-bus-name
+                // makes a later duplicate `Add` for the same item harmless.
+                let seeded: Vec<Event> = client
+                    .items()
+                    .lock()
+                    .expect("tray snapshot mutex should not be poisoned")
+                    .iter()
+                    .map(|(dest, (item, _menu))| Event::Add(dest.clone(), Box::new(item.clone())))
+                    .collect();
+
+                if sender
+                    .send(Message::update(move |reg| {
+                        let tray = reg.get_module_mut::<TrayMod>();
+                        for event in seeded {
+                            tray.apply_event(event);
+                        }
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                // Fold SNI events into the tray items until the stream is torn
+                // down.
+                loop {
+                    let event = match rx.recv().await {
+                        Ok(event) => event,
+                        // The client (and its bus connection) is gone.
+                        Err(RecvError::Closed) => return,
+                        // Fell behind; later events resync the list.
+                        Err(RecvError::Lagged(_)) => continue,
+                    };
+
+                    if sender
+                        .send(Message::update(move |reg| {
+                            reg.get_module_mut::<TrayMod>().apply_event(event);
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        }))
     }
 }
