@@ -5,10 +5,10 @@ use bar_rs_derive::Builder;
 use handlebars::Handlebars;
 use iced::futures::channel::mpsc::Sender;
 use iced::widget::{container, image, row, text};
-use iced::{Element, Subscription, futures::SinkExt, stream, widget::button::Style};
-use system_tray::client::{Client, Event, UpdateEvent};
+use iced::{Element, Subscription, futures::SinkExt, mouse, stream, widget::button::Style};
+use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast::error::RecvError, mpsc};
 
 #[cfg(feature = "svg")]
 use iced::widget::svg;
@@ -29,6 +29,10 @@ use super::Module;
 
 /// Placeholder glyph rendered for tray items whose icon can't be displayed.
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
+
+/// Capacity of the queue holding click activation requests until the tray
+/// subscription task drains them (see [`TrayMod::activate_tx`]).
+const ACTIVATE_QUEUE: usize = 8;
 
 /// Convert an SNI `IconPixmap` pixel buffer from ARGB32 (network byte order,
 /// `[A, R, G, B]` per pixel) into the RGBA8 (`[R, G, B, A]`) layout expected by
@@ -287,12 +291,57 @@ fn item_icon_from(
         .or_else(|| resolve_theme_icon(icon_name, theme_path))
 }
 
+/// Build the SNI activation request for a left/right click 
+fn activate_request(dest: &str, secondary: bool, x: i32, y: i32) -> ActivateRequest {
+    if secondary {
+        ActivateRequest::Secondary {
+            address: dest.to_string(),
+            x,
+            y,
+        }
+    } else {
+        ActivateRequest::Default {
+            address: dest.to_string(),
+            x,
+            y,
+        }
+    }
+}
+
+/// The `(x, y)` hint for an activation request
+fn cursor_xy(cursor: mouse::Cursor) -> (i32, i32) {
+    cursor
+        .position()
+        .map(|position| (position.x as i32, position.y as i32))
+        .unwrap_or((0, 0))
+}
+
+/// Message queueing an activation request for the item with bus name `dest`.
+/// Dropped when the tray subscription isn't up (client failed to initialize,
+/// or is being torn down).
+fn activate_message(dest: String, secondary: bool, x: i32, y: i32) -> Message {
+    Message::action(move |registry| {
+        let request = activate_request(&dest, secondary, x, y);
+        let Some(tray) = registry.try_get_module::<TrayMod>() else {
+            return;
+        };
+        let Some(sender) = &tray.activate_tx else {
+            return;
+        };
+        if sender.try_send(request).is_err() {
+            eprintln!("Failed to queue tray activation request: queue full or closed");
+        }
+    })
+}
+
 /// A single bar module rendering a row of StatusNotifierItem icons.
 #[derive(Default, Debug, Builder)]
 pub struct TrayMod {
     /// Tray icons ordered by bus registration order.
     items: Vec<TrayItem>,
     cfg_override: ModuleConfigOverride,
+    /// Queues click activation requests
+    activate_tx: Option<mpsc::Sender<ActivateRequest>>,
 }
 
 impl TrayMod {
@@ -313,8 +362,18 @@ impl TrayMod {
                 .into(),
         };
 
+        let dest_left = item.dest.clone();
+        let dest_right = item.dest.clone();
         button(container(icon).padding(padding))
             .style(|_, _| Style::default())
+            .on_press_with_context(move |_, _, cursor, _, _| {
+                let (x, y) = cursor_xy(cursor);
+                activate_message(dest_left.clone(), false, x, y)
+            })
+            .on_right_press_with_context(move |_, _, cursor, _, _| {
+                let (x, y) = cursor_xy(cursor);
+                activate_message(dest_right.clone(), true, x, y)
+            })
             .into()
     }
 
@@ -396,6 +455,10 @@ impl Module for TrayMod {
 
                 let mut rx = client.subscribe();
 
+                // Click activations are queued by the message handler and
+                // drained below — only this task can reach the client.
+                let (activate_tx, mut activate_rx) = mpsc::channel(ACTIVATE_QUEUE);
+
                 let seeded: Vec<Event> = client
                     .items()
                     .lock()
@@ -410,6 +473,7 @@ impl Module for TrayMod {
                         for event in seeded {
                             tray.apply_event(event);
                         }
+                        tray.activate_tx = Some(activate_tx);
                     }))
                     .await
                     .is_err()
@@ -418,21 +482,34 @@ impl Module for TrayMod {
                 }
 
                 loop {
-                    let event = match rx.recv().await {
-                        Ok(event) => event,
-                        Err(RecvError::Closed) => return,
-                        // Fell behind; later events resync the list.
-                        Err(RecvError::Lagged(_)) => continue,
-                    };
-
-                    if sender
-                        .send(Message::update(move |reg| {
-                            reg.get_module_mut::<TrayMod>().apply_event(event);
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        return;
+                    tokio::select! {
+                        event = rx.recv() => match event {
+                            Ok(event) => {
+                                if sender
+                                    .send(Message::update(move |reg| {
+                                        reg.get_module_mut::<TrayMod>().apply_event(event);
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(RecvError::Closed) => return,
+                            // Fell behind; later events resync the list.
+                            Err(RecvError::Lagged(_)) => continue,
+                        },
+                        request = activate_rx.recv() => match request {
+                            Some(request) => {
+                                if let Err(err) = client.activate(request).await {
+                                    eprintln!("Failed to activate tray item: {err}");
+                                }
+                            }
+                            // Every sender is gone: the module state holding
+                            // one has been replaced, so nothing can queue
+                            // requests anymore.
+                            None => return,
+                        },
                     }
                 }
             })
@@ -443,6 +520,35 @@ impl Module for TrayMod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_map_to_the_matching_activate_request() {
+        assert_eq!(
+            activate_request("foo", false, 1, 2),
+            ActivateRequest::Default {
+                address: "foo".to_string(),
+                x: 1,
+                y: 2
+            }
+        );
+        assert_eq!(
+            activate_request("foo", true, 3, 4),
+            ActivateRequest::Secondary {
+                address: "foo".to_string(),
+                x: 3,
+                y: 4
+            }
+        );
+    }
+
+    #[test]
+    fn activate_queue_accepts_requests_without_a_runtime() {
+        // The message handler queues requests via `try_send`, which must work
+        // outside any async runtime context.
+        let (tx, mut rx) = mpsc::channel(ACTIVATE_QUEUE);
+        tx.try_send(activate_request("foo", false, 0, 0)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(ActivateRequest::Default { .. })));
+    }
 
     #[test]
     fn resolve_theme_icon_finds_png_in_theme_dirs() {
