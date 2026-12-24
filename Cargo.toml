@@ -15,6 +15,9 @@ iced = { git = "https://github.com/pop-os/iced.git", branch = "master", features
   "wayland",
   "winit",
   "image",
+  # Renders SVG theme icons (e.g. the 100%-SVG `breeze-dark` theme) via
+  # resvg-backed tiny-skia rendering.
+  "svg",
 ] }
 smithay-client-toolkit = "0.20"
 notify = "8.2"

@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use bar_rs_derive::Builder;
 use handlebars::Handlebars;
 use iced::futures::channel::mpsc::Sender;
-use iced::widget::{container, image, row, text};
-use iced::{Element, Subscription, futures::SinkExt, stream, widget::button::Style};
-use system_tray::client::{Client, Event, UpdateEvent};
+use iced::widget::{column, container, image, row, rule, scrollable, svg, text};
+use iced::{
+    Color, Element, Rectangle, Subscription, futures::SinkExt, mouse, stream, widget::button::Style,
+};
+use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
+use system_tray::data::{BaseMap, apply_menu_diffs};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
 use system_tray::menu::{MenuItem, MenuType, ToggleState, ToggleType, TrayMenu};
 use tokio::sync::{OnceCell, broadcast::error::RecvError, mpsc};
@@ -125,20 +128,57 @@ fn gtk_icon_theme_name() -> Option<String> {
     None
 }
 
-/// Find `<name>.png` under an icon theme root. Searches breadth-first over
-/// category and size subdirectories (bounded depth) so the shallowest match
-/// wins and a huge theme can't stall the lookup.
+/// The pixels backing a tray icon: a raster handle (SNI pixmap or a PNG
+/// theme file) or a vector handle for SVG theme icons (themes like
+/// `breeze-dark` ship SVGs only).
+#[derive(Clone, Debug)]
+enum IconSource {
+    Raster(image::Handle),
+    Vector(svg::Handle),
+}
+
+/// Build the [`IconSource`] for a resolved theme file, keyed by its
+/// extension. Both PNG and SVG are understood.
+fn icon_source_from_path(path: &Path) -> Option<IconSource> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("png") => Some(IconSource::Raster(image::Handle::from_path(path))),
+        Some("svg") => Some(IconSource::Vector(svg::Handle::from_path(path))),
+        _ => None,
+    }
+}
+
+/// Render an [`IconSource`] at a fixed size.
+/// The element lifetime is a free parameter (not tied to `icon`'s borrow) so
+/// callers can place the result wherever their own elision rules require.
+fn icon_source_widget<'a>(icon: &IconSource, size: f32) -> Element<'a, Message> {
+    match icon {
+        IconSource::Raster(handle) => image(handle.clone()).width(size).height(size).into(),
+        IconSource::Vector(handle) => svg(handle.clone()).width(size).height(size).into(),
+    }
+}
+
+/// Find `<name>.svg` and `<name>.png`
+/// under an icon theme root. Searches breadth-first over category and size
+/// subdirectories (bounded depth) so the shallowest match wins and a huge
+/// theme can't stall the lookup. SVG takes priority when a theme ships both
+/// formats.
 fn find_theme_icon(root: &Path, name: &str) -> Option<PathBuf> {
-    let file_name = format!("{name}.png");
+    // Candidate file names in priority order.
+    let mut file_names = Vec::with_capacity(2);
+    file_names.push(format!("{name}.svg"));
+    file_names.push(format!("{name}.png"));
+
     // Directory depths: theme root (0), category (1), size (2); icon files
     // live at depth <= 4 under the root. Gajim for example needs at least 3.
     const MAX_DIR_DEPTH: usize = 3;
 
     let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
     while let Some((dir, depth)) = queue.pop_front() {
-        let candidate = dir.join(&file_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        for file_name in &file_names {
+            let candidate = dir.join(file_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
         if depth == MAX_DIR_DEPTH {
             continue;
@@ -158,13 +198,13 @@ fn find_theme_icon(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve an SNI `icon_name` to an image via the freedesktop icon theme
+/// Resolve an SNI `icon_name` to an icon via the freedesktop icon theme
 /// lookup: the app-provided `theme_path` first (a directory to search, or
 /// treated as a theme name), then the desktop's GTK theme, then `hicolor`.
 ///
-/// Only PNG files are resolved; SVG theme icons are not supported in v1 (the
-/// iced `svg` feature is not enabled).
-fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Option<image::Handle> {
+/// PNG and SVG theme files are both resolved (the active `breeze-dark`
+/// theme, for one, is 100% SVG).
+fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Option<IconSource> {
     let name = icon_name?.trim();
     if name.is_empty() {
         return None;
@@ -200,7 +240,7 @@ fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Opti
     roots
         .into_iter()
         .find_map(|root| find_theme_icon(&root, name))
-        .map(image::Handle::from_path)
+        .and_then(|path| icon_source_from_path(&path))
 }
 
 /// One tray icon rendered by [`TrayMod`].
@@ -209,7 +249,7 @@ struct TrayItem {
     /// Bus name of the item's owner, used to activate it.
     dest: String,
     title: String,
-    icon: Option<image::Handle>,
+    icon: Option<IconSource>,
     /// The item's `IconThemePath`, kept so `icon_name` can be re-resolved on
     /// [`UpdateEvent::Icon`] updates (which don't carry it).
     theme_path: Option<String>,
@@ -255,7 +295,7 @@ impl TrayItem {
 
 /// Resolve the icon for an SNI item: the pixmap takes priority, falling back
 /// to a theme-name lookup (design point 3).
-fn item_icon(item: &StatusNotifierItem) -> Option<image::Handle> {
+fn item_icon(item: &StatusNotifierItem) -> Option<IconSource> {
     item_icon_from(
         item.icon_name.as_deref(),
         item.icon_pixmap.as_deref(),
@@ -268,8 +308,10 @@ fn item_icon_from(
     icon_name: Option<&str>,
     icon_pixmap: Option<&[IconPixmap]>,
     theme_path: Option<&str>,
-) -> Option<image::Handle> {
-    pixmap_to_handle(icon_pixmap).or_else(|| resolve_theme_icon(icon_name, theme_path))
+) -> Option<IconSource> {
+    pixmap_to_handle(icon_pixmap)
+        .map(IconSource::Raster)
+        .or_else(|| resolve_theme_icon(icon_name, theme_path))
 }
 
 /// A single bar module rendering a row of StatusNotifierItem icons.
@@ -286,7 +328,11 @@ impl TrayMod {
         let padding = self.cfg_override.icon_margin.unwrap_or(config.icon_margin);
 
         let icon: Element<'_, Message> = match &item.icon {
-            Some(handle) => image(handle.clone()).width(size).height(size).into(),
+            Some(IconSource::Raster(handle)) => {
+                image(handle.clone()).width(size).height(size).into()
+            }
+            #[cfg(feature = "svg")]
+            Some(IconSource::Vector(handle)) => svg(handle.clone()).width(size).height(size).into(),
             None => text(FALLBACK_GLYPH)
                 .font(NERD_FONT)
                 .color(self.cfg_override.icon_color.unwrap_or(config.icon_color))
@@ -382,13 +428,8 @@ impl Module for TrayMod {
                     return;
                 };
 
-                // Subscribe before seeding so no events between registration
-                // and the snapshot are missed.
                 let mut rx = client.subscribe();
 
-                // Seed the item list from the client's current snapshot.
-                // Seeding goes through `apply_event`, whose upsert-by-bus-name
-                // makes a later duplicate `Add` for the same item harmless.
                 let seeded: Vec<Event> = client
                     .items()
                     .lock()
@@ -410,12 +451,9 @@ impl Module for TrayMod {
                     return;
                 }
 
-                // Fold SNI events into the tray items until the stream is torn
-                // down.
                 loop {
                     let event = match rx.recv().await {
                         Ok(event) => event,
-                        // The client (and its bus connection) is gone.
                         Err(RecvError::Closed) => return,
                         // Fell behind; later events resync the list.
                         Err(RecvError::Lagged(_)) => continue,
@@ -468,6 +506,12 @@ mod tests {
         std::fs::create_dir_all(app_theme.join("places")).unwrap();
         std::fs::write(app_theme.join("places/baz.png"), b"fake png").unwrap();
 
+        // SVG fixtures: `foo.svg` sits next to `foo.png` (SVG must take
+        // priority), `qux.svg` is SVG-only.
+        std::fs::write(status_icon.join("foo.svg"), b"<svg/>").unwrap();
+        std::fs::write(status_icon.join("qux.svg"), b"<svg/>").unwrap();
+        std::fs::write(app_theme.join("places/quux.svg"), b"<svg/>").unwrap();
+
         unsafe {
             std::env::set_var("XDG_DATA_HOME", &data);
             std::env::set_var("XDG_CONFIG_HOME", &config);
@@ -482,6 +526,19 @@ mod tests {
         // Unknown or missing names resolve to nothing.
         assert!(resolve_theme_icon(Some("nope"), None).is_none());
         assert!(resolve_theme_icon(None, None).is_none());
+
+        // SVG-only names resolve …
+        assert!(resolve_theme_icon(Some("qux"), None).is_some());
+        assert!(resolve_theme_icon(Some("quux"), Some(app_theme.to_str().unwrap())).is_some());
+        // … and SVG takes priority when a theme ships both formats.
+        assert!(matches!(
+            resolve_theme_icon(Some("foo"), None),
+            Some(IconSource::Vector(_))
+        ));
+        assert!(matches!(
+            resolve_theme_icon(Some("qux"), None),
+            Some(IconSource::Vector(_))
+        ));
 
         unsafe {
             std::env::remove_var("XDG_DATA_HOME");
