@@ -7,7 +7,9 @@ use iced::futures::channel::mpsc::Sender;
 use iced::widget::{container, image, row, text};
 use iced::{Element, Subscription, futures::SinkExt, mouse, stream, widget::button::Style};
 use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
+use system_tray::data::{BaseMap, apply_menu_diffs};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
+use system_tray::menu::TrayMenu;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 
 #[cfg(feature = "svg")]
@@ -234,7 +236,10 @@ struct TrayItem {
     /// [`UpdateEvent::Icon`] updates (which don't carry it).
     theme_path: Option<String>,
     status: Status,
-    menu: Option<String>,
+    /// SNI `Menu`: DBus object path of the app's `com.canonical.dbusmenu` export.
+    menu_path: Option<String>,
+    /// Latest DBusMenu root layout, when the app exports a menu.
+    menu_tree: Option<TrayMenu>,
 }
 
 impl TrayItem {
@@ -247,7 +252,8 @@ impl TrayItem {
             icon: item_icon(item),
             theme_path: item.icon_theme_path.clone(),
             status: item.status,
-            menu: item.menu.clone(),
+            menu_path: item.menu.clone(),
+            menu_tree: None,
         }
     }
 
@@ -266,9 +272,21 @@ impl TrayItem {
             }
             UpdateEvent::Status(status) => self.status = status,
             UpdateEvent::Title(title) => self.title = title.unwrap_or_default(),
+            // DBusMenu trees (phase 2): `Menu` replaces the root layout,
+            // `MenuDiff` patches it in place. `MenuConnect` is redundant — it
+            // carries the same object path as `StatusNotifierItem::menu` and
+            // is immediately followed by a `Menu` event.
+            UpdateEvent::Menu(menu) => self.menu_tree = Some(menu),
+            UpdateEvent::MenuDiff(diffs) => {
+                if let Some(tree) = self.menu_tree.as_mut() {
+                    // NOTE: the crate's `apply_menu_diffs` only patches
+                    // top-level items; diffs targeting nested submenu ids are
+                    // dropped (submenus are deferred — see plan).
+                    apply_menu_diffs(tree, &diffs);
+                }
+            }
             // `Tooltip`, `AttentionIcon` and `OverlayIcon` have no corresponding
-            // field yet, and `Menu`/`MenuDiff`/`MenuConnect` are stored for the
-            // DBusMenu popup phase (design point 6).
+            // field yet.
             _ => {}
         }
     }
@@ -336,6 +354,26 @@ fn activate_message(dest: String, secondary: bool, x: i32, y: i32) -> Message {
             eprintln!("Failed to queue tray activation request: queue full or closed");
         }
     })
+}
+
+/// Convert a client snapshot into the event sequence the module folds: one
+/// `Event::Add` per item, plus an `Event::Update(UpdateEvent::Menu)` for
+/// items that carry a DBusMenu tree (the snapshot pairs each item with its
+/// menu, which the live event stream delivers as `Menu` updates).
+fn seed_events(items: &BaseMap) -> Vec<Event> {
+    items
+        .iter()
+        .flat_map(|(dest, (item, menu))| {
+            let add = Event::Add(dest.clone(), Box::new(item.clone()));
+            match menu {
+                Some(menu) => vec![
+                    add,
+                    Event::Update(dest.clone(), UpdateEvent::Menu(menu.clone())),
+                ],
+                None => vec![add],
+            }
+        })
+        .collect()
 }
 
 /// A single bar module rendering a row of StatusNotifierItem icons.
@@ -493,13 +531,12 @@ impl Module for TrayMod {
                 // drained below — only this task can reach the client.
                 let (activate_tx, mut activate_rx) = mpsc::channel(ACTIVATE_QUEUE);
 
-                let seeded: Vec<Event> = client
-                    .items()
-                    .lock()
-                    .expect("tray snapshot mutex should not be poisoned")
-                    .iter()
-                    .map(|(dest, (item, _menu))| Event::Add(dest.clone(), Box::new(item.clone())))
-                    .collect();
+                let seeded = seed_events(
+                    &client
+                        .items()
+                        .lock()
+                        .expect("tray snapshot mutex should not be poisoned"),
+                );
 
                 if sender
                     .send(Message::update(move |reg| {
@@ -554,6 +591,7 @@ impl Module for TrayMod {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use system_tray::menu::{MenuDiff, MenuItem, MenuItemUpdate};
 
     #[test]
     fn clicks_map_to_the_matching_activate_request() {
@@ -592,7 +630,30 @@ mod tests {
             icon: None,
             theme_path: None,
             status: Status::default(),
-            menu: None,
+            menu_path: None,
+            menu_tree: None,
+        }
+    }
+
+    fn status_notifier_item(id: &str) -> StatusNotifierItem {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{id}","category":"ApplicationStatus","title":null,"status":"Active","window_id":0,"icon_theme_path":null,"icon_name":null,"icon_pixmap":null,"overlay_icon_name":null,"overlay_icon_pixmap":null,"attention_icon_name":null,"attention_icon_pixmap":null,"attention_movie_name":null,"tool_tip":null,"item_is_menu":false,"menu":null}}"#
+        ))
+        .unwrap()
+    }
+
+    fn menu_item(id: i32, label: &str) -> MenuItem {
+        MenuItem {
+            id,
+            label: Some(label.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn tray_menu(id: u32, items: Vec<MenuItem>) -> TrayMenu {
+        TrayMenu {
+            id,
+            submenus: items,
         }
     }
 
@@ -632,6 +693,124 @@ mod tests {
         // `ignore` wins over `filter`.
         tray.ignore = vec!["a".into()];
         assert_eq!(visible_ids(&tray), ["c"]);
+    }
+
+    #[test]
+    fn menu_update_replaces_the_tree() {
+        let mut item = tray_item("a");
+        item.apply_update(UpdateEvent::Menu(tray_menu(0, vec![menu_item(1, "old")])));
+        assert_eq!(item.menu_tree.as_ref().map(|m| m.id), Some(0));
+        assert_eq!(item.menu_tree.as_ref().map(|m| m.submenus.len()), Some(1));
+
+        // A subsequent full layout replaces the tree.
+        item.apply_update(UpdateEvent::Menu(tray_menu(
+            7,
+            vec![menu_item(2, "new-a"), menu_item(3, "new-b")],
+        )));
+        let tree = item.menu_tree.unwrap();
+        assert_eq!(tree.id, 7);
+        assert_eq!(tree.submenus.len(), 2);
+        assert_eq!(tree.submenus[0].label.as_deref(), Some("new-a"));
+    }
+
+    #[test]
+    fn menu_diff_patches_top_level_items_only() {
+        let mut item = tray_item("a");
+        item.apply_update(UpdateEvent::Menu(tray_menu(
+            0,
+            vec![menu_item(1, "old"), menu_item(2, "keep")],
+        )));
+
+        item.apply_update(UpdateEvent::MenuDiff(vec![MenuDiff {
+            id: 1,
+            update: MenuItemUpdate {
+                label: Some(Some("patched".to_string())),
+                ..Default::default()
+            },
+            remove: vec![],
+        }]));
+
+        let tree = item.menu_tree.as_ref().unwrap();
+        assert_eq!(tree.submenus[0].label.as_deref(), Some("patched"));
+        assert_eq!(tree.submenus[1].label.as_deref(), Some("keep"));
+
+        // Diffs targeting ids that aren't top-level items are dropped: the
+        // crate's `apply_menu_diffs` is shallow by design.
+        item.apply_update(UpdateEvent::MenuDiff(vec![MenuDiff {
+            id: 99,
+            update: MenuItemUpdate {
+                label: Some(Some("nested".to_string())),
+                ..Default::default()
+            },
+            remove: vec![],
+        }]));
+        assert_eq!(
+            item.menu_tree.as_ref().unwrap().submenus[0]
+                .label
+                .as_deref(),
+            Some("patched")
+        );
+    }
+
+    #[test]
+    fn seed_events_fold_menus_from_the_snapshot() {
+        let mut map = BaseMap::new();
+        map.insert(
+            ":1.a".to_string(),
+            (
+                status_notifier_item("a"),
+                Some(tray_menu(0, vec![menu_item(1, "one")])),
+            ),
+        );
+        map.insert(":1.b".to_string(), (status_notifier_item("b"), None));
+
+        let events = seed_events(&map);
+        // Every item yields an Add; items with a menu also yield an Update(Menu).
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Add(..)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Update(_, UpdateEvent::Menu(_))))
+                .count(),
+            1
+        );
+
+        let mut tray = TrayMod::default();
+        for event in events {
+            tray.apply_event(event);
+        }
+        assert_eq!(tray.items.len(), 2);
+        let with_menu = tray.items.iter().find(|i| i.id == "a").unwrap();
+        assert_eq!(
+            with_menu.menu_tree.as_ref().map(|m| m.submenus.len()),
+            Some(1)
+        );
+        let without = tray.items.iter().find(|i| i.id == "b").unwrap();
+        assert!(without.menu_tree.is_none());
+    }
+
+    #[test]
+    fn remove_drops_the_item_and_its_menu() {
+        let mut tray = TrayMod::default();
+        tray.apply_event(Event::Add(
+            ":1.a".to_string(),
+            Box::new(status_notifier_item("a")),
+        ));
+        tray.apply_event(Event::Update(
+            ":1.a".to_string(),
+            UpdateEvent::Menu(tray_menu(0, vec![menu_item(1, "one")])),
+        ));
+        assert_eq!(tray.items.len(), 1);
+        assert!(tray.items[0].menu_tree.is_some());
+
+        tray.apply_event(Event::Remove(":1.a".to_string()));
+        assert!(tray.items.is_empty());
     }
 
     #[test]
