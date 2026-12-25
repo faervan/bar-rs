@@ -37,8 +37,8 @@ use super::Module;
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
 
 /// Trailing hint on menu items that carry a submenu (`nf-fa-caret-right`,
-/// the ▸ triangle). Submenu navigation is deferred (top level only), so the
-/// hint is informational.
+/// the ▸ triangle). The popup renders the top level only, so the hint is
+/// informational.
 const SUBMENU_HINT: &str = "\u{f0da}";
 
 /// Capacity of the queue holding client-bound requests (activations, menu
@@ -251,7 +251,7 @@ fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Opti
 
 /// Strip mnemonic underscores from a DBusMenu label, per the spec: two
 /// consecutive underscores render as a single `_`, and any remaining ones
-/// (access-key markers) are dropped — v1 doesn't render access keys.
+/// (access-key markers) are dropped — access keys aren't rendered.
 ///
 /// NOTE: system-tray 0.8.9 already strips every `_` from `MenuItem::label`
 /// while parsing the DBus layout, so this is a no-op for live menus; it stays
@@ -306,10 +306,10 @@ fn menu_activation(dest: &str, menu_path: &str, item: &MenuItem) -> Option<Activ
 }
 
 /// Whether a menu item carries a submenu: DBusMenu signals that with
-/// `children-display: "submenu"` and/or a non-empty nested `submenu`. v1
-/// renders the top level only (with a ▸ hint), but this drives the
-/// close-after-activate decision: leaf activations close the popup,
-/// submenu-bearing items keep it open.
+/// `children-display: "submenu"` and/or a non-empty nested `submenu`. The
+/// popup renders the top level only (submenu-bearing items get a ▸ hint),
+/// and this drives the close-after-activate decision: leaf activations
+/// close the popup, submenu-bearing items keep it open.
 fn has_children(item: &MenuItem) -> bool {
     !item.submenu.is_empty() || item.children_display.as_deref() == Some("submenu")
 }
@@ -383,7 +383,7 @@ impl TrayItem {
             }
             UpdateEvent::Status(status) => self.status = status,
             UpdateEvent::Title(title) => self.title = title.unwrap_or_default(),
-            // DBusMenu trees (phase 2): `Menu` replaces the root layout,
+            // DBusMenu trees: `Menu` replaces the root layout,
             // `MenuDiff` patches it in place. `MenuConnect` is redundant — it
             // carries the same object path as `StatusNotifierItem::menu` and
             // is immediately followed by a `Menu` event.
@@ -392,7 +392,7 @@ impl TrayItem {
                 if let Some(tree) = self.menu_tree.as_mut() {
                     // NOTE: the crate's `apply_menu_diffs` only patches
                     // top-level items; diffs targeting nested submenu ids are
-                    // dropped (submenus are deferred — see plan).
+                    // dropped (the popup renders the top level only).
                     apply_menu_diffs(tree, &diffs);
                 }
             }
@@ -404,7 +404,7 @@ impl TrayItem {
 }
 
 /// Resolve the icon for an SNI item: the pixmap takes priority, falling back
-/// to a theme-name lookup (design point 3).
+/// to a theme-name lookup.
 fn item_icon(item: &StatusNotifierItem) -> Option<IconSource> {
     item_icon_from(
         item.icon_name.as_deref(),
@@ -460,7 +460,7 @@ fn cursor_xy(cursor: mouse::Cursor) -> (i32, i32) {
 enum TrayRequest {
     /// SNI/DBusMenu activation. `close_popup` carries the close-after-activate
     /// decision: leaf menu items close the popup on activation, submenu-bearing
-    /// items keep it open (menu-row buttons land with the popup rendering).
+    /// items keep it open.
     Activate {
         request: ActivateRequest,
         close_popup: bool,
