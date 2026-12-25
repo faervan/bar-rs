@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use bar_rs_derive::Builder;
 use handlebars::Handlebars;
 use iced::futures::channel::mpsc::Sender;
-use iced::widget::{container, image, row, text};
+use iced::widget::rule;
+use iced::widget::{column, container, image, row, scrollable, text};
 use iced::{
-    Element, Rectangle, Subscription, futures::SinkExt, mouse, stream, widget::button::Style,
+    Color, Element, Rectangle, Subscription, futures::SinkExt, mouse, stream, widget::button::Style,
 };
 use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
 use system_tray::data::{BaseMap, apply_menu_diffs};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
-use system_tray::menu::TrayMenu;
+use system_tray::menu::{MenuItem, MenuType, ToggleState, ToggleType, TrayMenu};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 
 #[cfg(feature = "svg")]
@@ -26,7 +27,7 @@ use crate::{
     config::{
         anchor::BarAnchor,
         module_config::{LocalModuleConfig, ModuleConfigOverride},
-        popup_config::PopupConfig,
+        popup_config::{PopupConfig, PopupConfigOverride},
     },
 };
 
@@ -35,15 +36,20 @@ use super::Module;
 /// Placeholder glyph rendered for tray items whose icon can't be displayed.
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
 
+/// Trailing hint on menu items that carry a submenu (`nf-fa-caret-right`,
+/// the ▸ triangle). Submenu navigation is deferred (top level only), so the
+/// hint is informational.
+const SUBMENU_HINT: &str = "\u{f0da}";
+
 /// Capacity of the queue holding client-bound requests (activations, menu
 /// opens) until the tray subscription task drains them (see
 /// [`TrayMod::request_tx`]).
 const REQUEST_QUEUE: usize = 8;
 
 /// Default width of the tray DBusMenu popup. Menus are narrower than the
-/// generic popup default (300); the height comes from the shared
-/// [`PopupConfig`] (default 300). Both become overridable via
-/// `[module_popup:tray]` once popup config lands.
+/// generic popup default (300); overridable via `[module_popup:tray] width`,
+/// as is the height (`[module_popup:tray] height`, which otherwise falls back
+/// to the shared [`PopupConfig`] height).
 const MENU_POPUP_WIDTH: i32 = 250;
 
 /// Convert an SNI `IconPixmap` pixel buffer from ARGB32 (network byte order,
@@ -144,6 +150,17 @@ fn icon_source_from_path(path: &Path) -> Option<IconSource> {
     }
 }
 
+/// Render an [`IconSource`] at a fixed size (SVG only with the `svg` feature).
+/// The element lifetime is a free parameter (not tied to `icon`'s borrow) so
+/// callers can place the result wherever their own elision rules require.
+fn icon_source_widget<'a>(icon: &IconSource, size: f32) -> Element<'a, Message> {
+    match icon {
+        IconSource::Raster(handle) => image(handle.clone()).width(size).height(size).into(),
+        #[cfg(feature = "svg")]
+        IconSource::Vector(handle) => svg(handle.clone()).width(size).height(size).into(),
+    }
+}
+
 /// Find `<name>.svg` (with the `svg` feature enabled) and `<name>.png`
 /// under an icon theme root. Searches breadth-first over category and size
 /// subdirectories (bounded depth) so the shallowest match wins and a huge
@@ -230,6 +247,90 @@ fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Opti
         .into_iter()
         .find_map(|root| find_theme_icon(&root, name))
         .and_then(|path| icon_source_from_path(&path))
+}
+
+/// Strip mnemonic underscores from a DBusMenu label, per the spec: two
+/// consecutive underscores render as a single `_`, and any remaining ones
+/// (access-key markers) are dropped — v1 doesn't render access keys.
+///
+/// NOTE: system-tray 0.8.9 already strips every `_` from `MenuItem::label`
+/// while parsing the DBus layout, so this is a no-op for live menus; it stays
+/// spec-correct for labels arriving via other paths (and in case the crate
+/// ever passes labels through verbatim).
+fn strip_mnemonics(label: &str) -> String {
+    const ESCAPED: &str = "\u{0}";
+    label
+        .replace("__", ESCAPED)
+        .replace('_', "")
+        .replace(ESCAPED, "_")
+}
+
+/// Leading glyph for a togglable menu item; `None` for items that can't be
+/// toggled. The codepoints are the FontAwesome 4 PUA values Nerd Fonts map
+/// their `nf-fa-*` glyphs to (check-square / check-square-o / minus for
+/// checkmarks, the circle pair for radios).
+fn toggle_glyph(toggle_type: ToggleType, toggle_state: ToggleState) -> Option<&'static str> {
+    match toggle_type {
+        ToggleType::CannotBeToggled => None,
+        ToggleType::Checkmark => match toggle_state {
+            ToggleState::On => Some("\u{f14a}"),
+            ToggleState::Off => Some("\u{f046}"),
+            ToggleState::Indeterminate => Some("\u{f068}"),
+        },
+        ToggleType::Radio => match toggle_state {
+            ToggleState::On => Some("\u{f192}"),
+            ToggleState::Off => Some("\u{f111}"),
+            ToggleState::Indeterminate => Some("\u{f068}"),
+        },
+    }
+}
+
+/// The menu items the popup renders: the visible ones, in layout order
+/// (separators included — they render as rules).
+fn visible_menu_items(menu: &TrayMenu) -> Vec<&MenuItem> {
+    menu.submenus.iter().filter(|item| item.visible).collect()
+}
+
+/// The activation a menu row click sends: `None` for rows that aren't
+/// interactive (separators and disabled items render without an `on_press`,
+/// so they can't produce a request anyway — keeping the mapping total makes
+/// that testable).
+fn menu_activation(dest: &str, menu_path: &str, item: &MenuItem) -> Option<ActivateRequest> {
+    (item.enabled && !matches!(item.menu_type, MenuType::Separator)).then(|| {
+        ActivateRequest::MenuItem {
+            address: dest.to_string(),
+            menu_path: menu_path.to_string(),
+            submenu_id: item.id,
+        }
+    })
+}
+
+/// Whether a menu item carries a submenu: DBusMenu signals that with
+/// `children-display: "submenu"` and/or a non-empty nested `submenu`. v1
+/// renders the top level only (with a ▸ hint), but this drives the
+/// close-after-activate decision: leaf activations close the popup,
+/// submenu-bearing items keep it open.
+fn has_children(item: &MenuItem) -> bool {
+    !item.submenu.is_empty() || item.children_display.as_deref() == Some("submenu")
+}
+
+/// Dim a color for non-interactive content (disabled menu rows): halve the
+/// alpha, keeping the hue.
+fn dimmed(color: Color) -> Color {
+    Color {
+        a: color.a / 2.0,
+        ..color
+    }
+}
+
+/// The icon for a menu row: the app-provided PNG bytes first, falling back to
+/// a theme-name lookup (menu items carry no theme path of their own).
+fn menu_icon_source(item: &MenuItem) -> Option<IconSource> {
+    item.icon_data
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| IconSource::Raster(image::Handle::from_bytes(bytes.to_vec())))
+        .or_else(|| resolve_theme_icon(item.icon_name.as_deref(), None))
 }
 
 /// One tray icon rendered by [`TrayMod`].
@@ -454,14 +555,15 @@ pub struct TrayMod {
     /// Tray icons ordered by bus registration order.
     items: Vec<TrayItem>,
     cfg_override: ModuleConfigOverride,
+    /// Styling of the DBusMenu popup window, from `[module_popup:tray]`.
+    popup_cfg_override: PopupConfigOverride,
     /// Queues client-bound requests (activations, menu opens) for the
     /// subscription task.
     request_tx: Option<mpsc::Sender<TrayRequest>>,
     /// Bus name of the item whose DBusMenu the popup window shows; set by the
     /// subscription task on every [`TrayRequest::OpenMenu`]. Stale-but-harmless
-    /// while the popup is closed: `popup_view` only renders while the window
-    /// exists, and every open is preceded by an `OpenMenu`.
-    #[allow(dead_code)] // read by `popup_view` once menu rendering lands
+    /// while the popup is closed: [`TrayMod::popup_view`] only renders while
+    /// the window exists, and every open is preceded by an `OpenMenu`.
     menu_popup_dest: Option<String>,
     /// SNI ids shown when `filter` is set; empty shows all.
     filter: Vec<String>,
@@ -495,11 +597,7 @@ impl TrayMod {
         let padding = self.cfg_override.icon_margin.unwrap_or(config.icon_margin);
 
         let icon: Element<'_, Message> = match &item.icon {
-            Some(IconSource::Raster(handle)) => {
-                image(handle.clone()).width(size).height(size).into()
-            }
-            #[cfg(feature = "svg")]
-            Some(IconSource::Vector(handle)) => svg(handle.clone()).width(size).height(size).into(),
+            Some(icon) => icon_source_widget(icon, size),
             None => text(FALLBACK_GLYPH)
                 .font(NERD_FONT)
                 .color(self.cfg_override.icon_color.unwrap_or(config.icon_color))
@@ -510,8 +608,14 @@ impl TrayMod {
         let dest_left = item.dest.clone();
         let dest_right = item.dest.clone();
         let menu_path = item.menu_path.clone();
-        // Captured by value so the click closures borrow nothing.
-        let height = popup_config.height;
+        // Captured by value so the click closures borrow nothing. The popup
+        // window defaults to [`MENU_POPUP_WIDTH`] wide and the shared
+        // [`PopupConfig`] height tall; `[module_popup:tray]` overrides both.
+        let width = self.popup_cfg_override.width.unwrap_or(MENU_POPUP_WIDTH);
+        let height = self
+            .popup_cfg_override
+            .height
+            .unwrap_or(popup_config.height);
         let anchor = *anchor;
         button(container(icon).padding(padding))
             .style(|_, _| Style::default())
@@ -528,7 +632,7 @@ impl TrayMod {
                 // reuse the shared `Message::popup` factory, then lift its
                 // dimension into the request the subscription task turns into
                 // the window toggle.
-                let popup = Message::popup::<TrayMod>(MENU_POPUP_WIDTH, height, &anchor)(
+                let popup = Message::popup::<TrayMod>(width, height, &anchor)(
                     event, layout, cursor, clipboard, bounds,
                 );
                 let dimension = match popup {
@@ -578,6 +682,105 @@ impl TrayMod {
             }
         }
     }
+
+    /// The tray item whose DBusMenu the popup window shows, together with its
+    /// root layout — `None` when there's no menu to show (popup closed, the
+    /// app hasn't pushed a layout yet, or the item vanished).
+    fn popup_menu_item(&self) -> Option<(&TrayItem, &TrayMenu)> {
+        let dest = self.menu_popup_dest.as_deref()?;
+        let tray_item = self.items.iter().find(|item| item.dest == dest)?;
+        Some((tray_item, tray_item.menu_tree.as_ref()?))
+    }
+
+    /// One DBusMenu row: separators render as rules; standard items as a
+    /// button row (optional icon, toggle-state glyph, mnemonic-stripped
+    /// label, submenu hint). Disabled items get no `on_press` (the vendored
+    /// button renders that as disabled) and a dimmed label.
+    fn render_menu_row<'a>(
+        &self,
+        tray_item: &'a TrayItem,
+        item: &'a MenuItem,
+        config: &'a PopupConfig,
+    ) -> Element<'a, Message> {
+        let text_color = self
+            .popup_cfg_override
+            .text_color
+            .unwrap_or(config.text_color);
+        match item.menu_type {
+            MenuType::Separator => rule::horizontal(1)
+                .style(move |_| rule::Style {
+                    color: text_color,
+                    radius: Default::default(),
+                    fill_mode: rule::FillMode::Full,
+                    snap: false,
+                })
+                .into(),
+            MenuType::Standard => {
+                let font_size = self
+                    .popup_cfg_override
+                    .font_size
+                    .unwrap_or(config.font_size);
+                let label_color = if item.enabled {
+                    text_color
+                } else {
+                    dimmed(text_color)
+                };
+
+                let mut cells: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+                if let Some(icon) = menu_icon_source(item) {
+                    cells.push(icon_source_widget(
+                        &icon,
+                        self.popup_cfg_override
+                            .icon_size
+                            .unwrap_or(config.icon_size),
+                    ));
+                }
+                if let Some(glyph) = toggle_glyph(item.toggle_type, item.toggle_state) {
+                    cells.push(
+                        text(glyph)
+                            .font(NERD_FONT)
+                            .size(font_size)
+                            .color(label_color)
+                            .into(),
+                    );
+                }
+                cells.push(
+                    text(strip_mnemonics(item.label.as_deref().unwrap_or_default()))
+                        .size(font_size)
+                        .color(label_color)
+                        .into(),
+                );
+                if has_children(item) {
+                    cells.push(
+                        text(SUBMENU_HINT)
+                            .font(NERD_FONT)
+                            .size(font_size)
+                            .color(dimmed(text_color))
+                            .into(),
+                    );
+                }
+
+                let on_press = menu_activation(
+                    &tray_item.dest,
+                    tray_item.menu_path.as_deref().unwrap_or_default(),
+                    item,
+                )
+                .map(|request| {
+                    tray_request_message(TrayRequest::Activate {
+                        request,
+                        close_popup: !has_children(item),
+                    })
+                });
+
+                button(
+                    row(cells).spacing(self.popup_cfg_override.spacing.unwrap_or(config.spacing)),
+                )
+                .on_press_maybe(on_press)
+                .style(|_, _| Style::default())
+                .into()
+            }
+        }
+    }
 }
 
 impl Module for TrayMod {
@@ -610,15 +813,68 @@ impl Module for TrayMod {
         .into()
     }
 
+    fn popup_view<'a>(
+        &'a self,
+        config: &'a PopupConfig,
+        _template: &Handlebars,
+    ) -> Element<'a, Message> {
+        // Rows of the popup's menu: the visible items of the item marked by
+        // `menu_popup_dest`, in layout order. The tree arrives asynchronously —
+        // a right-click opens the window and queues `AboutToShow`, and the
+        // app's subsequent `LayoutChanged` becomes a `Menu` event — so until
+        // then (or permanently, if the app stays quiet) the placeholder shows.
+        let content: Element<'a, Message> = match self.popup_menu_item() {
+            Some((tray_item, menu)) => scrollable(
+                column(
+                    visible_menu_items(menu)
+                        .into_iter()
+                        .map(|item| self.render_menu_row(tray_item, item, config)),
+                )
+                .spacing(self.popup_cfg_override.spacing.unwrap_or(config.spacing)),
+            )
+            .into(),
+            None => text("No menu available")
+                .size(
+                    self.popup_cfg_override
+                        .font_size
+                        .unwrap_or(config.font_size),
+                )
+                .color(
+                    self.popup_cfg_override
+                        .text_color
+                        .unwrap_or(config.text_color),
+                )
+                .into(),
+        };
+        container(content)
+            .padding(self.popup_cfg_override.padding.unwrap_or(config.padding))
+            .style(|_| container::Style {
+                background: Some(
+                    self.popup_cfg_override
+                        .background
+                        .unwrap_or(config.background),
+                ),
+                border: self.popup_cfg_override.border.unwrap_or(config.border),
+                ..Default::default()
+            })
+            .fill_maybe(
+                self.popup_cfg_override
+                    .fill_content_to_size
+                    .unwrap_or(config.fill_content_to_size),
+            )
+            .into()
+    }
+
     impl_wrapper!();
 
     fn read_config(
         &mut self,
         config: &HashMap<String, Option<String>>,
-        _popup_config: &HashMap<String, Option<String>>,
+        popup_config: &HashMap<String, Option<String>>,
         _templates: &mut Handlebars,
     ) {
         self.cfg_override = config.into();
+        self.popup_cfg_override.update(popup_config);
         self.filter = parse_id_list(self.cfg_override.filter.as_ref());
         self.ignore = parse_id_list(self.cfg_override.ignore.as_ref());
     }
@@ -1053,6 +1309,71 @@ mod tests {
 
         tray.apply_event(Event::Remove(":1.a".to_string()));
         assert!(tray.items.is_empty());
+    }
+
+    #[test]
+    fn strip_mnemonics_follows_the_dbusmenu_label_spec() {
+        // Lone underscores mark access keys and vanish …
+        assert_eq!(strip_mnemonics("_File"), "File");
+        assert_eq!(strip_mnemonics("_"), "");
+        assert_eq!(strip_mnemonics("_a_b_"), "ab");
+        // … while doubled ones collapse to a single literal underscore.
+        assert_eq!(strip_mnemonics("Na__me"), "Na_me");
+        assert_eq!(strip_mnemonics("___"), "_");
+        // Underscore-free labels pass through untouched.
+        assert_eq!(strip_mnemonics("Plain label"), "Plain label");
+        assert_eq!(strip_mnemonics(""), "");
+    }
+
+    #[test]
+    fn visible_menu_items_keeps_only_visible_rows_in_order() {
+        let mut hidden = menu_item(2, "hidden");
+        hidden.visible = false;
+        let mut first = menu_item(1, "first");
+        first.visible = true;
+        let mut second = menu_item(3, "second");
+        second.visible = true;
+
+        let menu = tray_menu(0, vec![first, hidden, second]);
+        let labels: Vec<&str> = visible_menu_items(&menu)
+            .iter()
+            .map(|item| item.label.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(labels, ["first", "second"]);
+    }
+
+    #[test]
+    fn menu_activation_maps_only_enabled_standard_rows() {
+        let mut enabled = menu_item(5, "Go");
+        enabled.enabled = true;
+        assert_eq!(
+            menu_activation(":1.a", "/org/dbusmenu", &enabled),
+            Some(ActivateRequest::MenuItem {
+                address: ":1.a".to_string(),
+                menu_path: "/org/dbusmenu".to_string(),
+                submenu_id: 5,
+            })
+        );
+
+        // Disabled rows render without an `on_press`, so they must not map.
+        let mut disabled = menu_item(6, "No");
+        disabled.enabled = false;
+        assert_eq!(menu_activation(":1.a", "/org/dbusmenu", &disabled), None);
+
+        // Separators are not interactive either.
+        let mut separator = menu_item(7, "");
+        separator.menu_type = MenuType::Separator;
+        separator.enabled = true;
+        assert_eq!(menu_activation(":1.a", "/org/dbusmenu", &separator), None);
+
+        // `has_children` drives the close-after-activate decision.
+        assert!(!has_children(&enabled));
+        let mut with_submenu = menu_item(8, "More");
+        with_submenu.children_display = Some("submenu".to_string());
+        assert!(has_children(&with_submenu));
+        let mut with_nested = menu_item(9, "More");
+        with_nested.submenu = vec![menu_item(10, "nested")];
+        assert!(has_children(&with_nested));
     }
 
     #[test]
