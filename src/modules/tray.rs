@@ -29,7 +29,8 @@ use crate::{
 
 use super::Module;
 
-/// Placeholder glyph rendered for tray items whose icon can't be displayed.
+/// Placeholder glyph rendered for tray items that provide no icon info at all
+/// (no `IconName`, no `IconPixmap`).
 const FALLBACK_GLYPH: &str = "\u{f0c9}";
 
 /// Trailing hint on menu items that carry a submenu (`nf-fa-caret-right`,
@@ -338,6 +339,8 @@ struct TrayItem {
     id: String,
     title: String,
     icon: Option<IconSource>,
+    /// Whether the app exported icon info (`IconName`/`IconPixmap`) at all.
+    icon_provided: bool,
     /// The item's `IconThemePath`, kept so `icon_name` can be re-resolved on
     /// [`UpdateEvent::Icon`] updates (which don't carry it).
     theme_path: Option<String>,
@@ -356,6 +359,10 @@ impl TrayItem {
             id: item.id.clone(),
             title: item.title.clone().unwrap_or_default(),
             icon: item_icon(item),
+            icon_provided: icon_info_provided(
+                item.icon_name.as_deref(),
+                item.icon_pixmap.as_deref(),
+            ),
             theme_path: item.icon_theme_path.clone(),
             status: item.status,
             menu_path: item.menu.clone(),
@@ -375,6 +382,8 @@ impl TrayItem {
                     icon_pixmap.as_deref(),
                     self.theme_path.as_deref(),
                 );
+                self.icon_provided =
+                    icon_info_provided(icon_name.as_deref(), icon_pixmap.as_deref());
             }
             UpdateEvent::Status(status) => self.status = status,
             UpdateEvent::Title(title) => self.title = title.unwrap_or_default(),
@@ -406,6 +415,14 @@ fn item_icon(item: &StatusNotifierItem) -> Option<IconSource> {
         item.icon_pixmap.as_deref(),
         item.icon_theme_path.as_deref(),
     )
+}
+
+/// Whether an SNI item carries any icon info at all: a non-empty `IconName`
+/// or a non-empty `IconPixmap`. Empty/absent on both means the app exports no
+/// icon, which is the only case [`FALLBACK_GLYPH`] stands in for.
+fn icon_info_provided(icon_name: Option<&str>, icon_pixmap: Option<&[IconPixmap]>) -> bool {
+    icon_name.is_some_and(|name| !name.trim().is_empty())
+        || icon_pixmap.is_some_and(|pixmap| !pixmap.is_empty())
 }
 
 /// Resolve an icon from its individual parts: pixmap first, then theme name.
@@ -593,10 +610,14 @@ impl TrayMod {
 
         let icon: Element<'_, Message> = match &item.icon {
             Some(icon) => icon_source_widget(icon, size),
+            // The app exported icon info but it doesn't resolve here, emtpy text keeps the slot's geometry
+            None if item.icon_provided => text("").height(size).width(size).into(),
             None => text(FALLBACK_GLYPH)
+                .height(size)
+                .width(size)
                 .font(NERD_FONT)
                 .color(self.cfg_override.icon_color.unwrap_or(config.icon_color))
-                .size(size)
+                .center()
                 .into(),
         };
 
@@ -1103,6 +1124,7 @@ mod tests {
             id: id.to_string(),
             title: String::new(),
             icon: None,
+            icon_provided: false,
             theme_path: None,
             status: Status::default(),
             menu_path: None,
