@@ -15,6 +15,9 @@ iced = { git = "https://github.com/pop-os/iced.git", branch = "master", features
   "wayland",
   "winit",
   "image",
+  # Renders SVG theme icons (e.g. the 100%-SVG `breeze-dark` theme) via
+  # resvg-backed tiny-skia rendering.
+  "svg",
 ] }
 smithay-client-toolkit = "0.20"
 notify = "8.2"
@@ -37,11 +40,6 @@ serde = { version = "1.0", features = ["derive"] }
 reqwest = "0.13"
 libc = "0.2"
 bluer = { version = "0.17", features = ["bluetoothd"] }
-
-[features]
-# Renders SVG theme icons (e.g. the 100%-SVG `breeze-dark` theme) via
-# iced's `svg` feature (resvg-backed tiny-skia rendering).
-svg = ["iced/svg"]
 
 [profile.dev.package."*"]
 opt-level = 3

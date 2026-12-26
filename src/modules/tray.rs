@@ -6,7 +6,7 @@ use bar_rs_derive::Builder;
 use handlebars::Handlebars;
 use iced::futures::channel::mpsc::Sender;
 use iced::widget::rule;
-use iced::widget::{column, container, image, row, scrollable, text};
+use iced::widget::{column, container, image, row, scrollable, svg, text};
 use iced::{
     Color, Element, Rectangle, Subscription, futures::SinkExt, mouse, stream, widget::button::Style,
 };
@@ -15,9 +15,6 @@ use system_tray::data::{BaseMap, apply_menu_diffs};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
 use system_tray::menu::{MenuItem, MenuType, ToggleState, ToggleType, TrayMenu};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
-
-#[cfg(feature = "svg")]
-use iced::widget::svg;
 
 use crate::button::button;
 use crate::fill::FillExt;
@@ -130,38 +127,35 @@ fn gtk_icon_theme_name() -> Option<String> {
 }
 
 /// The pixels backing a tray icon: a raster handle (SNI pixmap or a PNG
-/// theme file) or — with the `svg` feature enabled — a vector handle for
-/// SVG theme icons (themes like `breeze-dark` ship SVGs only).
+/// theme file) or a vector handle for SVG theme icons (themes like
+/// `breeze-dark` ship SVGs only).
 #[derive(Clone, Debug)]
 enum IconSource {
     Raster(image::Handle),
-    #[cfg(feature = "svg")]
     Vector(svg::Handle),
 }
 
 /// Build the [`IconSource`] for a resolved theme file, keyed by its
-/// extension. PNG is always understood; SVG only with the `svg` feature.
+/// extension. Both PNG and SVG are understood.
 fn icon_source_from_path(path: &Path) -> Option<IconSource> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("png") => Some(IconSource::Raster(image::Handle::from_path(path))),
-        #[cfg(feature = "svg")]
         Some("svg") => Some(IconSource::Vector(svg::Handle::from_path(path))),
         _ => None,
     }
 }
 
-/// Render an [`IconSource`] at a fixed size (SVG only with the `svg` feature).
+/// Render an [`IconSource`] at a fixed size.
 /// The element lifetime is a free parameter (not tied to `icon`'s borrow) so
 /// callers can place the result wherever their own elision rules require.
 fn icon_source_widget<'a>(icon: &IconSource, size: f32) -> Element<'a, Message> {
     match icon {
         IconSource::Raster(handle) => image(handle.clone()).width(size).height(size).into(),
-        #[cfg(feature = "svg")]
         IconSource::Vector(handle) => svg(handle.clone()).width(size).height(size).into(),
     }
 }
 
-/// Find `<name>.svg` (with the `svg` feature enabled) and `<name>.png`
+/// Find `<name>.svg` and `<name>.png`
 /// under an icon theme root. Searches breadth-first over category and size
 /// subdirectories (bounded depth) so the shallowest match wins and a huge
 /// theme can't stall the lookup. SVG takes priority when a theme ships both
@@ -169,7 +163,6 @@ fn icon_source_widget<'a>(icon: &IconSource, size: f32) -> Element<'a, Message> 
 fn find_theme_icon(root: &Path, name: &str) -> Option<PathBuf> {
     // Candidate file names in priority order.
     let mut file_names = Vec::with_capacity(2);
-    #[cfg(feature = "svg")]
     file_names.push(format!("{name}.svg"));
     file_names.push(format!("{name}.png"));
 
@@ -207,9 +200,8 @@ fn find_theme_icon(root: &Path, name: &str) -> Option<PathBuf> {
 /// lookup: the app-provided `theme_path` first (a directory to search, or
 /// treated as a theme name), then the desktop's GTK theme, then `hicolor`.
 ///
-/// PNG theme files are always resolved; SVG theme files too when the `svg`
-/// cargo feature is enabled (the active `breeze-dark` theme, for one, is
-/// 100% SVG).
+/// PNG and SVG theme files are both resolved (the active `breeze-dark`
+/// theme, for one, is 100% SVG).
 fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Option<IconSource> {
     let name = icon_name?.trim();
     if name.is_empty() {
@@ -1404,8 +1396,8 @@ mod tests {
         std::fs::create_dir_all(app_theme.join("places")).unwrap();
         std::fs::write(app_theme.join("places/baz.png"), b"fake png").unwrap();
 
-        // SVG fixtures, resolved only with the `svg` feature: `foo.svg` sits
-        // next to `foo.png` (SVG must take priority), `qux.svg` is SVG-only.
+        // SVG fixtures: `foo.svg` sits next to `foo.png` (SVG must take
+        // priority), `qux.svg` is SVG-only.
         std::fs::write(status_icon.join("foo.svg"), b"<svg/>").unwrap();
         std::fs::write(status_icon.join("qux.svg"), b"<svg/>").unwrap();
         std::fs::write(app_theme.join("places/quux.svg"), b"<svg/>").unwrap();
@@ -1425,23 +1417,18 @@ mod tests {
         assert!(resolve_theme_icon(Some("nope"), None).is_none());
         assert!(resolve_theme_icon(None, None).is_none());
 
-        #[cfg(feature = "svg")]
-        {
-            // SVG-only names resolve …
-            assert!(resolve_theme_icon(Some("qux"), None).is_some());
-            assert!(resolve_theme_icon(Some("quux"), Some(app_theme.to_str().unwrap())).is_some());
-            // … and SVG takes priority when a theme ships both formats.
-            assert!(matches!(
-                resolve_theme_icon(Some("foo"), None),
-                Some(IconSource::Vector(_))
-            ));
-            assert!(matches!(
-                resolve_theme_icon(Some("qux"), None),
-                Some(IconSource::Vector(_))
-            ));
-        }
-        #[cfg(not(feature = "svg"))]
-        assert!(resolve_theme_icon(Some("qux"), None).is_none());
+        // SVG-only names resolve …
+        assert!(resolve_theme_icon(Some("qux"), None).is_some());
+        assert!(resolve_theme_icon(Some("quux"), Some(app_theme.to_str().unwrap())).is_some());
+        // … and SVG takes priority when a theme ships both formats.
+        assert!(matches!(
+            resolve_theme_icon(Some("foo"), None),
+            Some(IconSource::Vector(_))
+        ));
+        assert!(matches!(
+            resolve_theme_icon(Some("qux"), None),
+            Some(IconSource::Vector(_))
+        ));
 
         unsafe {
             std::env::remove_var("XDG_DATA_HOME");
