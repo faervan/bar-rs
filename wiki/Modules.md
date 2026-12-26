@@ -30,6 +30,7 @@ The following modules are currently available:
 | [wayfire.workspaces](./Modules:-Wayfire.md) | Shows the currently open workspace |
 | [niri.window](./Modules:-Niri.md) | Shows the title or app_id of the currently focused window |
 | [niri.workspaces](./Modules:-Niri.md) | Shows the currently open workspaces |
+| [tray](./Modules:-Tray.md) | Shows system tray icons reported over SNI (StatusNotifierItem), with DBusMenu popups |
 
 To configure modules individually use a section name like this:
 ```ini

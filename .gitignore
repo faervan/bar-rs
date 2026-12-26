@@ -1,5 +1,7 @@
 # Rust build files
 **/target
+# Separate target dir for system-clippy runs (rustc-version mismatch with the nix toolchain)
+target-clippy
 
 # Rust toolchain and build configuration
 # Can be used to speed up development compiles by enabling unstable tools like the mold linker and
