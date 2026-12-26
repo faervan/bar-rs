@@ -102,15 +102,15 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// The desktop's GTK icon theme name, read from `gtk-3.0/settings.ini` then
-/// `gtk-4.0/settings.ini` under `$XDG_CONFIG_HOME` (defaulting to `~/.config`).
+/// The desktop's GTK icon theme name, read from `gtk-4.0/settings.ini` then
+/// `gtk-3.0/settings.ini` under `$XDG_CONFIG_HOME` (defaulting to `~/.config`).
 fn gtk_icon_theme_name() -> Option<String> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
 
-    for version in ["gtk-3.0", "gtk-4.0"] {
+    for version in ["gtk-4.0", "gtk-3.0"] {
         let Ok(contents) = std::fs::read_to_string(config_home.join(version).join("settings.ini"))
         else {
             continue;
