@@ -80,8 +80,8 @@ fn pixmap_to_handle(pixmaps: Option<&[IconPixmap]>) -> Option<image::Handle> {
 }
 
 /// `$XDG_DATA_HOME` (defaulting to `~/.local/share`) followed by each entry
-/// of `$XDG_DATA_DIRS` (defaulting to `/usr/local/share:/usr/share`), per
-/// the XDG Base Directory specification.
+/// of `$XDG_DATA_DIRS` (defaulting to `/usr/local/share:/usr/share`).
+/// Refer: <https://specifications.freedesktop.org/basedir/latest/>
 fn xdg_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
@@ -101,6 +101,7 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
 
 /// The desktop's GTK icon theme name, read from `gtk-4.0/settings.ini` then
 /// `gtk-3.0/settings.ini` under `$XDG_CONFIG_HOME` (defaulting to `~/.config`).
+/// Refer: <https://docs.gtk.org/gtk4/property.Settings.gtk-icon-theme-name.html>
 fn gtk_icon_theme_name() -> Option<String> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
