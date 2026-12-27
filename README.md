@@ -35,7 +35,9 @@ For a list of all currently supported modules, see [the Wiki](https://github.com
 - [ ] sway workspace + window modules
 - [ ] custom modules
 - [ ] additional modules (pacman updates...)
-- [x] system tray support
+- system tray support
+  - [x] primary menu support (partial support withtout submenu)
+  - [ ] submenu support
 - [ ] plugin api (for custom rust modules)
 - [ ] custom fonts
 - [ ] X11 support
