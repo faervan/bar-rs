@@ -7,7 +7,8 @@ use handlebars::Handlebars;
 use iced::futures::channel::mpsc::Sender;
 use iced::widget::{column, container, image, row, rule, scrollable, svg, text};
 use iced::{
-    Color, Element, Rectangle, Subscription, futures::SinkExt, mouse, stream, widget::button::Style,
+    Color, Element, Padding, Rectangle, Subscription, futures::SinkExt, mouse, stream,
+    widget::button::Style,
 };
 use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
 use system_tray::data::{BaseMap, apply_menu_diffs};
@@ -524,6 +525,25 @@ fn tray_popup_toggle(dimension: Rectangle<i32>) -> Message {
     }
 }
 
+/// Cancel the icon padding's effect on the popup's placement.
+fn compensate_popup_padding(
+    dimension: Rectangle<i32>,
+    anchor: BarAnchor,
+    padding: Padding,
+) -> Rectangle<i32> {
+    match anchor {
+        BarAnchor::Top => Rectangle {
+            y: dimension.y + padding.top as i32 - padding.bottom as i32,
+            ..dimension
+        },
+        BarAnchor::Left => Rectangle {
+            x: dimension.x + padding.left as i32 - padding.right as i32,
+            ..dimension
+        },
+        BarAnchor::Bottom | BarAnchor::Right => dimension,
+    }
+}
+
 /// Message queueing a client-bound request for the tray subscription task.
 /// Dropped when the subscription isn't up (client failed to initialize, or
 /// is being torn down).
@@ -655,6 +675,7 @@ impl TrayMod {
                     Message::Popup { dimension, .. } => dimension,
                     _ => unreachable!("Message::popup always builds a Popup message"),
                 };
+                let dimension = compensate_popup_padding(dimension, anchor, padding);
                 tray_request_message(right_click_request(
                     &dest_right,
                     menu_path.as_deref(),
@@ -1116,6 +1137,53 @@ mod tests {
             }
             other => panic!("expected a Popup message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn popup_padding_compensation_cancels_the_icon_padding() {
+        // The `horizontal.ini` example: `icon_margin = -2 0 -5 0` shrinks the
+        // button by 3px vertically.
+        // Compensating restores the zero-padding placement when open popup.
+        let dimension = Rectangle {
+            x: 100,
+            y: 13,
+            width: MENU_POPUP_WIDTH,
+            height: 300,
+        };
+        let padding = Padding {
+            top: -2.,
+            right: 0.,
+            bottom: -5.,
+            left: 0.,
+        };
+        assert_eq!(
+            compensate_popup_padding(dimension, BarAnchor::Top, padding).y,
+            16
+        );
+
+        // Horizontal padding shifts a left-anchored bar's placement (x =
+        // bounds.width) the same way.
+        let horizontal = Padding {
+            top: 0.,
+            right: -3.,
+            bottom: 0.,
+            left: -2.,
+        };
+        assert_eq!(
+            compensate_popup_padding(dimension, BarAnchor::Left, horizontal).x,
+            101
+        );
+
+        // Bottom/right anchors place the popup off its own dimensions, which
+        // the button's padding doesn't touch.
+        assert_eq!(
+            compensate_popup_padding(dimension, BarAnchor::Bottom, padding),
+            dimension
+        );
+        assert_eq!(
+            compensate_popup_padding(dimension, BarAnchor::Right, padding),
+            dimension
+        );
     }
 
     fn tray_item(id: &str) -> TrayItem {
