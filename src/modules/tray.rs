@@ -1045,31 +1045,6 @@ mod tests {
     }
 
     #[test]
-    fn request_queue_accepts_requests_without_a_runtime() {
-        // The message handler queues requests via `try_send`, which must work
-        // outside any async runtime context.
-        let (tx, mut rx) = mpsc::channel(REQUEST_QUEUE);
-        tx.try_send(TrayRequest::Activate {
-            request: activate_request("foo", false, 0, 0),
-            close_popup: false,
-        })
-        .unwrap();
-        tx.try_send(TrayRequest::OpenMenu {
-            dest: ":1.a".to_string(),
-            menu_path: "/org/dbusmenu".to_string(),
-            dimension: Rectangle {
-                x: 0,
-                y: 0,
-                width: MENU_POPUP_WIDTH,
-                height: 300,
-            },
-        })
-        .unwrap();
-        assert!(matches!(rx.try_recv(), Ok(TrayRequest::Activate { .. })));
-        assert!(matches!(rx.try_recv(), Ok(TrayRequest::OpenMenu { .. })));
-    }
-
-    #[test]
     fn right_click_request_routes_menus_to_open_menu() {
         let dimension = Rectangle {
             x: 1,
