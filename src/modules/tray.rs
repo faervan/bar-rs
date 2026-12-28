@@ -132,12 +132,14 @@ fn gtk_icon_theme_name() -> Option<String> {
 }
 
 /// The pixels backing a tray icon: a raster handle (SNI pixmap or a PNG
-/// theme file) or a vector handle for SVG theme icons (themes like
-/// `breeze-dark` ship SVGs only).
+/// theme file), a vector handle for SVG theme icons (themes like
+/// `breeze-dark` ship SVGs only), or a font glyph mapped via `icon_map`.
 #[derive(Clone, Debug)]
 enum IconSource {
     Raster(image::Handle),
     Vector(svg::Handle),
+    /// A single-character font glyph replacing an app-reported icon name.
+    Glyph(String),
 }
 
 /// Build the [`IconSource`] for a resolved theme file, keyed by its
@@ -150,13 +152,22 @@ fn icon_source_from_path(path: &Path) -> Option<IconSource> {
     }
 }
 
-/// Render an [`IconSource`] at a fixed size.
+/// Render an [`IconSource`] at a fixed size. `color` tints glyph sources
+/// (raster and vector handles carry their own pixels).
 /// The element lifetime is a free parameter (not tied to `icon`'s borrow) so
 /// callers can place the result wherever their own elision rules require.
-fn icon_source_widget<'a>(icon: &IconSource, size: f32) -> Element<'a, Message> {
+fn icon_source_widget<'a>(icon: &IconSource, size: f32, color: Color) -> Element<'a, Message> {
     match icon {
         IconSource::Raster(handle) => image(handle.clone()).width(size).height(size).into(),
         IconSource::Vector(handle) => svg(handle.clone()).width(size).height(size).into(),
+        IconSource::Glyph(glyph) => text(glyph.clone())
+            .font(NERD_FONT)
+            .size(size)
+            .color(color)
+            .center()
+            .width(size)
+            .height(size)
+            .into(),
     }
 }
 
@@ -244,6 +255,116 @@ fn resolve_theme_icon(icon_name: Option<&str>, theme_path: Option<&str>) -> Opti
         .into_iter()
         .find_map(|root| find_theme_icon(&root, name))
         .and_then(|path| icon_source_from_path(&path))
+}
+
+/// Parse the comma-separated `name=replacement` pairs of the `icon_map`
+/// config value: each pair maps an SNI icon name to
+///  - a replacement theme icon name
+///  - image path, or
+///  - font glyph. `\u{…}` decoded by `decode_unicode_escapes`
+///
+/// Entries without an `=`, empty key or empty value are dropped (with a warning).
+fn parse_icon_map(value: Option<&String>) -> Vec<(String, String)> {
+    let mut map = Vec::new();
+    let Some(value) = value else {
+        return map;
+    };
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        match entry.split_once('=') {
+            Some((name, replacement))
+                if !name.trim().is_empty() && !replacement.trim().is_empty() =>
+            {
+                map.push((
+                    name.trim().to_string(),
+                    decode_unicode_escapes(replacement.trim()),
+                ))
+            }
+            _ => eprintln!(
+                "icon_map: ignoring malformed entry {entry:?} (expected name=replacement)"
+            ),
+        }
+    }
+    map
+}
+
+/// Decode `\u{…}` escape sequences (e.g. `\u{1f4df}`).
+/// - Hex digits are case-insensitive;
+/// - malformed or out-of-range sequences are kept as-is (with a warning)
+fn decode_unicode_escapes(value: &str) -> String {
+    const ESCAPE: &str = "\\u{";
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(pos) = rest.find(ESCAPE) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + ESCAPE.len()..];
+        match after.find('}') {
+            Some(end) => match u32::from_str_radix(after[..end].trim(), 16)
+                .ok()
+                .and_then(char::from_u32)
+            {
+                Some(c) => {
+                    out.push(c);
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    eprintln!("icon_map: invalid unicode escape in {value:?}");
+                    out.push_str(ESCAPE);
+                    rest = after;
+                }
+            },
+            None => {
+                eprintln!("icon_map: unterminated unicode escape in {value:?}");
+                out.push_str(ESCAPE);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_path_like(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with("~/")
+}
+
+fn expand_tilde(value: &str) -> PathBuf {
+    match value.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .unwrap_or_else(|| PathBuf::from(value)),
+        None => PathBuf::from(value),
+    }
+}
+
+/// Resolve an `icon_map` replacement value:
+/// - a path-like value loads from disk (PNG or SVG, like theme files)
+/// - a single-character value renders as a font glyph
+/// - anything else is looked up as a theme icon name.
+fn resolve_icon_replacement(replacement: &str) -> Option<IconSource> {
+    if !is_path_like(replacement) {
+        // A single Unicode scalar is a font glyph …
+        if replacement.chars().count() == 1 {
+            return Some(IconSource::Glyph(replacement.to_string()));
+        }
+        return resolve_theme_icon(Some(replacement), None);
+    }
+    let path = expand_tilde(replacement);
+    if !path.is_file() {
+        eprintln!("icon_map: {replacement} is not a file");
+        return None;
+    }
+    let source = icon_source_from_path(&path);
+    if source.is_none() {
+        eprintln!("icon_map: {} is not a .png or .svg file", path.display());
+    }
+    source
 }
 
 /// Strip mnemonic underscores from a DBusMenu label, per the spec: two
@@ -342,6 +463,12 @@ struct TrayItem {
     icon: Option<IconSource>,
     /// Whether the app exported icon info (`IconName`/`IconPixmap`) at all.
     icon_provided: bool,
+    /// The item's raw SNI `IconName`, kept so [`TrayItem::apply_icon_map`]
+    /// can look up `icon_map` replacements and [`TrayMod::read_config`] can
+    /// re-resolve the icon on hot reload.
+    icon_name: Option<String>,
+    /// The item's raw SNI `IconPixmap`, kept for the same reason.
+    icon_pixmap: Option<Vec<IconPixmap>>,
     /// The item's `IconThemePath`, kept so `icon_name` can be re-resolved on
     /// [`UpdateEvent::Icon`] updates (which don't carry it).
     theme_path: Option<String>,
@@ -364,10 +491,31 @@ impl TrayItem {
                 item.icon_name.as_deref(),
                 item.icon_pixmap.as_deref(),
             ),
+            icon_name: item.icon_name.clone(),
+            icon_pixmap: item.icon_pixmap.clone(),
             theme_path: item.icon_theme_path.clone(),
             status: item.status,
             menu_path: item.menu.clone(),
             menu_tree: None,
+        }
+    }
+
+    /// Try replace the resolved icon when the item's SNI `IconName` with
+    /// the `icon_map` and resolves replacement
+    fn apply_icon_map(&mut self, icon_map: &[(String, String)]) {
+        let Some(name) = self
+            .icon_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return;
+        };
+        let Some((_, replacement)) = icon_map.iter().find(|(key, _)| key == name) else {
+            return;
+        };
+        if let Some(icon) = resolve_icon_replacement(replacement) {
+            self.icon = Some(icon);
         }
     }
 
@@ -385,6 +533,8 @@ impl TrayItem {
                 );
                 self.icon_provided =
                     icon_info_provided(icon_name.as_deref(), icon_pixmap.as_deref());
+                self.icon_name = icon_name; // raw, will resolved when `icon_map` changes.
+                self.icon_pixmap = icon_pixmap; // raw, will resolved when `icon_map` changes.
             }
             UpdateEvent::Status(status) => self.status = status,
             UpdateEvent::Title(title) => self.title = title.unwrap_or_default(),
@@ -601,6 +751,10 @@ pub struct TrayMod {
     filter: Vec<String>,
     /// SNI ids hidden by `ignore`.
     ignore: Vec<String>,
+    /// `(icon name, replacement)` pairs:
+    /// 0: SNI `IconName` as a key
+    /// 1: replacement (another theme icon name, an image path, or glyph)
+    icon_map: Vec<(String, String)>,
 }
 
 /// Split a comma-separated config value into trimmed, non-empty entries.
@@ -627,16 +781,17 @@ impl TrayMod {
     ) -> Element<'_, Message> {
         let size = self.cfg_override.icon_size.unwrap_or(config.icon_size);
         let padding = self.cfg_override.icon_margin.unwrap_or(config.icon_margin);
+        let icon_color = self.cfg_override.icon_color.unwrap_or(config.icon_color);
 
         let icon: Element<'_, Message> = match &item.icon {
-            Some(icon) => icon_source_widget(icon, size),
+            Some(icon) => icon_source_widget(icon, size, icon_color),
             // The app exported icon info but it doesn't resolve here, emtpy text keeps the slot's geometry
             None if item.icon_provided => text("").height(size).width(size).into(),
             None => text(FALLBACK_GLYPH)
                 .height(size)
                 .width(size)
                 .font(NERD_FONT)
-                .color(self.cfg_override.icon_color.unwrap_or(config.icon_color))
+                .color(icon_color)
                 .center()
                 .into(),
         };
@@ -703,7 +858,8 @@ impl TrayMod {
             // Upsert by bus name so a re-registered item (or a duplicate Add racing
             // the seed snapshot) never produces a second row.
             Event::Add(dest, item) => {
-                let tray_item = TrayItem::from_notifier(dest, &item);
+                let mut tray_item = TrayItem::from_notifier(dest, &item);
+                tray_item.apply_icon_map(&self.icon_map);
                 match self.items.iter_mut().find(|i| i.dest == tray_item.dest) {
                     Some(existing) => *existing = tray_item,
                     None => self.items.push(tray_item),
@@ -712,6 +868,7 @@ impl TrayMod {
             Event::Update(dest, update) => {
                 if let Some(item) = self.items.iter_mut().find(|i| i.dest == dest) {
                     item.apply_update(update);
+                    item.apply_icon_map(&self.icon_map);
                 }
             }
             Event::Remove(dest) => {
@@ -770,6 +927,7 @@ impl TrayMod {
                         self.popup_cfg_override
                             .icon_size
                             .unwrap_or(config.icon_size),
+                        text_color,
                     ));
                 }
                 if let Some(glyph) = toggle_glyph(item.toggle_type, item.toggle_state) {
@@ -914,6 +1072,16 @@ impl Module for TrayMod {
         self.popup_cfg_override.update(popup_config);
         self.filter = parse_id_list(self.cfg_override.filter.as_ref());
         self.ignore = parse_id_list(self.cfg_override.ignore.as_ref());
+        self.icon_map = parse_icon_map(self.cfg_override.icon_map.as_ref());
+
+        for item in &mut self.items {
+            item.icon = item_icon_from(
+                item.icon_name.as_deref(),
+                item.icon_pixmap.as_deref(),
+                item.theme_path.as_deref(),
+            );
+            item.apply_icon_map(&self.icon_map);
+        }
     }
 
     fn subscription(&self) -> Option<Subscription<Message>> {
@@ -1193,6 +1361,8 @@ mod tests {
             title: String::new(),
             icon: None,
             icon_provided: false,
+            icon_name: None,
+            icon_pixmap: None,
             theme_path: None,
             status: Status::default(),
             menu_path: None,
@@ -1258,6 +1428,189 @@ mod tests {
         // `ignore` wins over `filter`.
         tray.ignore = vec!["a".into()];
         assert_eq!(visible_ids(&tray), ["c"]);
+    }
+
+    #[test]
+    fn parse_icon_map_splits_pairs() {
+        let value = "spotify-linux-32=spotify-linux-64, foo = /tmp/foo.png, bar=".to_string();
+        assert_eq!(
+            parse_icon_map(Some(&value)),
+            vec![
+                (
+                    "spotify-linux-32".to_string(),
+                    "spotify-linux-64".to_string()
+                ),
+                ("foo".to_string(), "/tmp/foo.png".to_string()),
+            ]
+        );
+        assert!(parse_icon_map(None).is_empty());
+        // Entries with an empty key or replacement are dropped …
+        assert!(parse_icon_map(Some(&"foo=".to_string())).is_empty());
+        assert!(parse_icon_map(Some(&"=bar".to_string())).is_empty());
+        // … while a replacement containing further `=` signs keeps them
+        // (only the first `=` separates key from value).
+        assert_eq!(
+            parse_icon_map(Some(&"foo=a=b".to_string())),
+            vec![("foo".to_string(), "a=b".to_string())]
+        );
+        // `\u{…}` escapes in replacements are decoded at parse time.
+        assert_eq!(
+            parse_icon_map(Some(&"foo=\\u{41}\\u{42}".to_string())),
+            vec![("foo".to_string(), "AB".to_string())]
+        );
+    }
+
+    #[test]
+    fn decode_unicode_escapes_handles_valid_and_malformed_sequences() {
+        assert_eq!(decode_unicode_escapes(r"\u{1f4df}"), "📟");
+        // Hex digits are case-insensitive …
+        assert_eq!(decode_unicode_escapes(r"\u{F0C9}"), "\u{f0c9}");
+        // … and escapes may sit inside plain text.
+        assert_eq!(decode_unicode_escapes("a\\u{41}b"), "aAb");
+        // Malformed or out-of-range sequences are kept verbatim …
+        assert_eq!(decode_unicode_escapes(r"\u{zzz}"), r"\u{zzz}");
+        assert_eq!(decode_unicode_escapes(r"\u{110000}"), r"\u{110000}");
+        assert_eq!(decode_unicode_escapes(r"\u{"), r"\u{");
+        // … while escape-free values pass through unchanged.
+        assert_eq!(
+            decode_unicode_escapes("spotify-linux-64"),
+            "spotify-linux-64"
+        );
+    }
+
+    #[test]
+    fn path_like_values_and_tilde_expansion() {
+        assert!(is_path_like("/abs/path.png"));
+        assert!(is_path_like("./rel.png"));
+        assert!(is_path_like("../up.png"));
+        assert!(is_path_like("~/tilde.png"));
+        assert!(!is_path_like("theme-icon-name"));
+        assert!(!is_path_like(""));
+
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(
+                expand_tilde("~/foo.png"),
+                PathBuf::from(home).join("foo.png")
+            );
+        }
+        assert_eq!(expand_tilde("/abs/foo.png"), PathBuf::from("/abs/foo.png"));
+    }
+
+    #[test]
+    fn icon_map_overrides_item_icons() {
+        let dir = std::env::temp_dir().join(format!("bar-rs-icon-map-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let icon_path = dir.join("custom.png");
+        std::fs::write(&icon_path, b"fake png").unwrap();
+        let svg_path = dir.join("custom.svg");
+        std::fs::write(&svg_path, b"<svg/>").unwrap();
+
+        let png_map = parse_icon_map(Some(&format!("some-app-icon={}", icon_path.display())));
+        let svg_map = parse_icon_map(Some(&format!("some-app-icon={}", svg_path.display())));
+        let missing_map = parse_icon_map(Some(&format!(
+            "some-app-icon={}",
+            dir.join("missing.png").display()
+        )));
+        let unknown_name_map =
+            parse_icon_map(Some(&"some-app-icon=bar-rs-no-such-icon-xyz".to_string()));
+
+        // A path replacement fills in an item that exports no icon at all …
+        let mut item = tray_item("a");
+        item.icon_name = Some("some-app-icon".to_string());
+        item.apply_icon_map(&png_map);
+        assert!(matches!(item.icon, Some(IconSource::Raster(_))));
+
+        // … and wins over an icon the app exported as a pixmap (a .svg
+        // replacement swaps the Raster source for a Vector one).
+        let mut item = tray_item("b");
+        item.icon_name = Some("some-app-icon".to_string());
+        item.icon = Some(IconSource::Raster(image::Handle::from_rgba(
+            1,
+            1,
+            vec![0; 4],
+        )));
+        item.apply_icon_map(&svg_map);
+        assert!(matches!(item.icon, Some(IconSource::Vector(_))));
+
+        // Unmapped names are left alone …
+        let mut item = tray_item("c");
+        item.icon_name = Some("another-app-icon".to_string());
+        item.apply_icon_map(&png_map);
+        assert!(item.icon.is_none());
+
+        // … and so are items whose replacement doesn't resolve (missing file,
+        // unknown theme name): the override degrades to the item's own icon.
+        let mut item = tray_item("d");
+        item.icon_name = Some("some-app-icon".to_string());
+        item.apply_icon_map(&missing_map);
+        assert!(item.icon.is_none());
+        let mut item = tray_item("e");
+        item.icon_name = Some("some-app-icon".to_string());
+        item.apply_icon_map(&unknown_name_map);
+        assert!(item.icon.is_none());
+
+        // A single-character replacement renders as a font glyph — written
+        // either as a `\u{…}` escape or as a raw character.
+        let glyph_map = parse_icon_map(Some(&"some-app-icon=\\u{1f4df}".to_string()));
+        let mut item = tray_item("f");
+        item.icon_name = Some("some-app-icon".to_string());
+        item.apply_icon_map(&glyph_map);
+        assert!(matches!(item.icon, Some(IconSource::Glyph(_))));
+        let raw_glyph_map = parse_icon_map(Some(&"some-app-icon=🌡".to_string()));
+        let mut item = tray_item("g");
+        item.icon_name = Some("some-app-icon".to_string());
+        item.apply_icon_map(&raw_glyph_map);
+        assert!(matches!(item.icon, Some(IconSource::Glyph(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_map_applies_on_registration_and_hot_reload() {
+        let dir = std::env::temp_dir().join(format!("bar-rs-icon-map-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let icon_path = dir.join("custom.png");
+        std::fs::write(&icon_path, b"fake png").unwrap();
+        let icon_map_value = format!("spotify-linux-32={}", icon_path.display());
+
+        // An item registering while `icon_map` is configured shows the override …
+        let mut tray = TrayMod {
+            icon_map: parse_icon_map(Some(&icon_map_value)),
+            ..Default::default()
+        };
+        let mut notifier = status_notifier_item("a");
+        notifier.icon_name = Some("spotify-linux-32".to_string());
+        tray.apply_event(Event::Add(":1.a".to_string(), Box::new(notifier)));
+        assert!(matches!(tray.items[0].icon, Some(IconSource::Raster(_))));
+
+        // … while an item registered before the config arrived only picks the
+        // override up on the reload that reads it.
+        let mut tray = TrayMod::default();
+        let mut notifier = status_notifier_item("a");
+        notifier.icon_name = Some("spotify-linux-32".to_string());
+        tray.apply_event(Event::Add(":1.a".to_string(), Box::new(notifier)));
+        assert!(tray.items[0].icon.is_none());
+
+        let config = HashMap::from([("icon_map".to_string(), Some(icon_map_value))]);
+        let empty = HashMap::new();
+        let mut templates = Handlebars::new();
+        tray.read_config(&config, &empty, &mut templates);
+        assert!(matches!(tray.items[0].icon, Some(IconSource::Raster(_))));
+
+        // An SNI icon update keeps the stored raw parts in sync, so later
+        // overrides match the app's current icon name: the old mapping stops
+        // applying and the (unmapped, pixmap-less) new name resolves to none.
+        tray.items[0].apply_update(UpdateEvent::Icon {
+            icon_name: Some("bar-rs-no-such-icon-xyz".to_string()),
+            icon_pixmap: None,
+        });
+        assert_eq!(
+            tray.items[0].icon_name.as_deref(),
+            Some("bar-rs-no-such-icon-xyz")
+        );
+        assert!(tray.items[0].icon.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
