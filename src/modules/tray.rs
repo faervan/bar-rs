@@ -181,8 +181,8 @@ fn find_theme_icon(root: &Path, name: &str) -> Option<PathBuf> {
     file_names.push(format!("{name}.png"));
 
     // Directory depths: theme root (0), category (1), size (2); icon files
-    // live at depth <= 3 under the root.
-    const MAX_DIR_DEPTH: usize = 2;
+    // live at depth <= 4 under the root. Gajim for example needs at least 3.
+    const MAX_DIR_DEPTH: usize = 3;
 
     let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
     while let Some((dir, depth)) = queue.pop_front() {
