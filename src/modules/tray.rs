@@ -983,6 +983,10 @@ impl Module for TrayMod {
         "tray".to_string()
     }
 
+    fn active(&self) -> bool {
+        !self.visible_items().is_empty()
+    }
+
     fn view(
         &self,
         config: &LocalModuleConfig,
@@ -991,9 +995,6 @@ impl Module for TrayMod {
         _handlebars: &Handlebars,
     ) -> Element<'_, Message> {
         let items = self.visible_items();
-        if items.is_empty() {
-            return container(text("")).into();
-        }
 
         let content: Vec<Element<'_, Message>> = items
             .iter()
