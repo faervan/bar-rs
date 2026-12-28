@@ -36,7 +36,7 @@ For a list of all currently supported modules, see [the Wiki](https://github.com
 - [ ] custom modules
 - [ ] additional modules (pacman updates...)
 - system tray support
-  - [x] primary menu support (partial support withtout submenu)
+  - [x] primary menu support (partial support without submenu)
   - [ ] submenu support
 - [ ] plugin api (for custom rust modules)
 - [ ] custom fonts
