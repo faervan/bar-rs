@@ -58,7 +58,7 @@ static SYSTEM_TRAY_CLIENT: OnceCell<Option<Client>> = OnceCell::const_new();
 /// [`image::Handle::from_rgba`].
 fn argb32_to_rgba(pixels: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(pixels.len());
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         // px == [A, R, G, B]; emit [R, G, B, A].
         rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
     }
