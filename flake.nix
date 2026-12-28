@@ -6,10 +6,7 @@
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        flake-utils.follows = "flake-utils";
-      };
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
@@ -22,6 +19,29 @@
         };
         cargoToml = "${self}/Cargo.toml";
         cargoTomlConfig = builtins.fromTOML (builtins.readFile cargoToml);
+        # Toolchain CI builds with, parsed from the `env.toolchain` entry in
+        # .github/workflows/rust.yml so Nix and CI can never drift apart
+        # (e.g. `nightly-2026-03-06` -> rust-bin.nightly."2026-03-06").
+        rustToolchain =
+          let
+            workflow = builtins.readFile "${self}/.github/workflows/rust.yml";
+            lines = builtins.filter builtins.isString (builtins.split "\n" workflow);
+            # first `toolchain: <channel>` line of the workflow env block
+            channel =
+              let
+                matches = builtins.filter (line: builtins.match "[ ]*toolchain:[ ]*[^ ]+.*" line != null) lines;
+              in
+              if matches == [] then
+                builtins.throw "no `toolchain:` entry in the env block of .github/workflows/rust.yml"
+              else
+                builtins.head (builtins.match "[ ]*toolchain:[ ]*([^ ]+).*" (builtins.head matches));
+            # rustup toolchain name `<channel>-<version>`, e.g. nightly-2026-03-06
+            parts = builtins.match "([a-zA-Z]+)-(.+)" channel;
+          in
+          if parts == null then
+            builtins.throw "unexpected toolchain `${channel}` in .github/workflows/rust.yml (expected `<channel>-<version>`, e.g. nightly-2026-03-06)"
+          else
+            pkgs.rust-bin.${builtins.head parts}.${builtins.elemAt parts 1};
         nativeBuildInputs = with pkgs; [ 
           # free, grep, printf, awk are assuemed installed
           pkg-config
@@ -40,7 +60,9 @@
               libxkbcommon
               openssl
               pkg-config
-              pkgs.rust-bin.stable.${cargoTomlConfig.package.rust-version}.minimal
+              rustToolchain.minimal
+              rustToolchain.clippy
+              rustToolchain.rustfmt
               wayland
               dbus
             ];
@@ -57,7 +79,7 @@
               wayland
               dbus
           ];
-          craneLib = (crane.mkLib pkgs).overrideToolchain (p: pkgs.rust-bin.stable.${cargoTomlConfig.package.rust-version}.default);
+          craneLib = (crane.mkLib pkgs).overrideToolchain (p: rustToolchain.default);
           doCheck = false;
           src = self;
           version = cargoTomlConfig.package.version;
