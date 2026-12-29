@@ -15,7 +15,7 @@ use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
 use system_tray::data::{BaseMap, apply_menu_diffs};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
 use system_tray::menu::{MenuItem, MenuType, ToggleState, ToggleType, TrayMenu};
-use tokio::sync::{broadcast::error::RecvError, mpsc};
+use tokio::sync::{OnceCell, broadcast::error::RecvError, mpsc};
 
 use crate::button::button;
 use crate::fill::FillExt;
@@ -50,6 +50,9 @@ const REQUEST_QUEUE: usize = 8;
 /// as is the height (`[module_popup:tray] height`, which otherwise falls back
 /// to the shared [`PopupConfig`] height).
 const MENU_POPUP_WIDTH: i32 = 250;
+
+/// Process-wide system-tray client, created exactly once.
+static SYSTEM_TRAY_CLIENT: OnceCell<Option<Client>> = OnceCell::const_new();
 
 /// Convert an SNI `IconPixmap` pixel buffer from ARGB32 (network byte order,
 /// `[A, R, G, B]` per pixel) into the RGBA8 (`[R, G, B, A]`) layout expected by
@@ -1086,12 +1089,19 @@ impl Module for TrayMod {
     fn subscription(&self) -> Option<Subscription<Message>> {
         Some(Subscription::run(|| {
             stream::channel(1, |mut sender: Sender<Message>| async move {
-                let client = match Client::new().await {
-                    Ok(client) => client,
-                    Err(err) => {
-                        eprintln!("Failed to initialize system-tray client: {err}");
-                        return;
-                    }
+                let Some(client) = SYSTEM_TRAY_CLIENT
+                    .get_or_init(|| async {
+                        match Client::new().await {
+                            Ok(client) => Some(client),
+                            Err(err) => {
+                                eprintln!("Failed to initialize system-tray client: {err}");
+                                None
+                            }
+                        }
+                    })
+                    .await
+                else {
+                    return;
                 };
 
                 let mut rx = client.subscribe();
