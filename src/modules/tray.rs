@@ -878,6 +878,15 @@ impl TrayMod {
         }
     }
 
+    /// Reconcile the rendered list against a full client snapshot after the
+    /// broadcast stream lagged
+    fn resync(&mut self, snapshot: &BaseMap) {
+        self.items.retain(|item| snapshot.contains_key(&item.dest));
+        for event in seed_events(snapshot) {
+            self.apply_event(event);
+        }
+    }
+
     /// The tray item whose DBusMenu the popup window shows, together with its
     /// root layout — `None` when there's no menu to show (popup closed, the
     /// app hasn't pushed a layout yet, or the item vanished).
@@ -1147,8 +1156,23 @@ impl Module for TrayMod {
                                 }
                             }
                             Err(RecvError::Closed) => return,
-                            // Fell behind; later events resync the list.
-                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Lagged(_)) => {
+                                let snapshot: BaseMap = client
+                                    .items()
+                                    .lock()
+                                    .expect("tray snapshot mutex should not be poisoned")
+                                    .clone();
+                                if sender
+                                    .send(Message::update(move |reg| {
+                                        reg.get_module_mut::<TrayMod>()
+                                            .resync(&snapshot);
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                         },
                         request = request_rx.recv() => match request {
                             Some(TrayRequest::Activate { request, close_popup }) => {
@@ -1732,6 +1756,45 @@ mod tests {
 
         tray.apply_event(Event::Remove(":1.a".to_string()));
         assert!(tray.items.is_empty());
+    }
+
+    #[test]
+    fn resync_reconciles_the_list_against_the_snapshot() {
+        let mut tray = TrayMod::default();
+        for id in ["a", "b", "c"] {
+            tray.apply_event(Event::Add(
+                format!(":1.{id}"),
+                Box::new(status_notifier_item(id)),
+            ));
+        }
+        assert_eq!(visible_ids(&tray), vec!["a", "b", "c"]);
+
+        // The stream lagged and dropped events: ":1.b" vanished upstream,
+        // ":1.a" was re-registered under a new SNI id, and ":1.d" appeared
+        // carrying a menu tree.
+        let mut snapshot = BaseMap::new();
+        snapshot.insert(":1.a".to_string(), (status_notifier_item("a2"), None));
+        snapshot.insert(
+            ":1.d".to_string(),
+            (
+                status_notifier_item("d"),
+                Some(tray_menu(0, vec![menu_item(1, "one")])),
+            ),
+        );
+
+        tray.resync(&snapshot);
+
+        // Vanished items are dropped, the changed one is replaced in place
+        // (order preserved), the new one appends …
+        assert_eq!(visible_ids(&tray), vec!["a2", "d"]);
+        // … and the resynced menu tree is attached like a live Menu update.
+        let d = tray.items.iter().find(|i| i.dest == ":1.d").unwrap();
+        assert_eq!(d.menu_tree.as_ref().map(|m| m.id), Some(0));
+        assert_eq!(d.menu_tree.as_ref().map(|m| m.submenus.len()), Some(1));
+
+        // Resyncing twice is a no-op beyond upserts: the list stays stable.
+        tray.resync(&snapshot);
+        assert_eq!(visible_ids(&tray), vec!["a2", "d"]);
     }
 
     #[test]
