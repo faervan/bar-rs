@@ -1071,9 +1071,10 @@ impl Module for TrayMod {
     ) {
         self.cfg_override = config.into();
         self.popup_cfg_override.update(popup_config);
-        self.filter = parse_id_list(self.cfg_override.filter.as_ref());
-        self.ignore = parse_id_list(self.cfg_override.ignore.as_ref());
-        self.icon_map = parse_icon_map(self.cfg_override.icon_map.as_ref());
+
+        self.filter = parse_id_list(config.get("filter").and_then(|v| v.as_ref()));
+        self.ignore = parse_id_list(config.get("ignore").and_then(|v| v.as_ref()));
+        self.icon_map = parse_icon_map(config.get("icon_map").and_then(|v| v.as_ref()));
 
         for item in &mut self.items {
             item.icon = item_icon_from(
