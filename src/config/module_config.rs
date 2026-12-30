@@ -88,9 +88,6 @@ pub struct ModuleConfigOverride {
     pub background: Option<Option<Background>>,
     pub border: Option<Border>,
     pub action: Option<OnClickAction>,
-    pub filter: Option<String>,
-    pub ignore: Option<String>,
-    pub icon_map: Option<String>,
 }
 
 impl From<&HashMap<String, Option<String>>> for ModuleConfigOverride {
@@ -150,9 +147,6 @@ impl From<&HashMap<String, Option<String>>> for ModuleConfigOverride {
                     None
                 }
             },
-            filter: map.get("filter").and_then(|s| s.clone()),
-            ignore: map.get("ignore").and_then(|s| s.clone()),
-            icon_map: map.get("icon_map").and_then(|s| s.clone()),
         }
     }
 }
