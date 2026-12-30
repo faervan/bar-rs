@@ -24,6 +24,7 @@ use memory::MemoryMod;
 use net::{NetDownloadMod, NetPublicIpMod, NetUploadMod};
 use niri::{NiriWindowMod, NiriWorkspaceMod};
 use time::TimeMod;
+use tray::TrayMod;
 use volume::VolumeMod;
 use wayfire::{WayfireWindowMod, WayfireWorkspaceMod};
 
@@ -50,8 +51,6 @@ pub mod time;
 pub mod tray;
 pub mod volume;
 pub mod wayfire;
-
-pub use tray::TrayMod;
 
 pub trait Module: Any + Debug + Send + Sync + Downcast {
     /// The name used to enable the Module in the config.
