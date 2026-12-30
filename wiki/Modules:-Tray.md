@@ -14,8 +14,12 @@ You can override the default settings defined in [Module Styling](./Modules.md) 
 
 The SNI id is the item's `Id` property: application-chosen, consistent between sessions, usually an app id like `org.kde.kdeconnect`. A standard watcher (e.g. Plasma's) exposes the bus name of every registered item as its `RegisteredStatusNotifierItems` property; each item's id can then be inspected with:
 ```sh
+# Get ids
+busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems
+# Inspect this id, and get SNIs
 busctl --user introspect :1.123 /StatusNotifierItem org.kde.StatusNotifierItem
 ```
+We can use `/scripts/list-sni.sh` to list all SNIs with their ids.
 
 `icon_map` overrides the `IconName` an app exports — useful when the app registers an icon name your theme doesn't carry (or one you'd rather not show), e.g. Spotify's `spotify-linux-32`:
 ```ini
