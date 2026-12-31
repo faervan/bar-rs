@@ -675,6 +675,41 @@ fn tray_popup_toggle(dimension: Rectangle<i32>) -> Message {
     }
 }
 
+/// The zero-dimension toggle that closes the tray popup (the same-`TypeId`
+/// close branch in `Bar::update` ignores the dimension).
+fn tray_popup_close() -> Message {
+    tray_popup_toggle(Rectangle {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    })
+}
+
+/// The popup-window transition a right-click on a menu-bearing tray icon
+/// produces, given the popup's open state as tracked by the subscription
+/// task (`None` closed, `Some(dest)` open showing that item's menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupTransition {
+    /// The popup is closed — open it under the clicked item.
+    Open,
+    /// The clicked item's menu is already open — close the popup (toggle).
+    Close,
+    /// A different item's menu is open — switch: close the open window and
+    /// reopen it under the clicked item, so the popup repositions beneath the
+    /// new icon instead of disappearing.
+    Switch,
+}
+
+/// Classify a right-click on `dest` against the popup's tracked open state.
+fn menu_popup_transition(open_dest: Option<&str>, dest: &str) -> PopupTransition {
+    match open_dest {
+        None => PopupTransition::Open,
+        Some(current) if current == dest => PopupTransition::Close,
+        Some(_) => PopupTransition::Switch,
+    }
+}
+
 /// Cancel the icon padding's effect on the popup's placement.
 fn compensate_popup_padding(
     dimension: Rectangle<i32>,
@@ -1130,6 +1165,9 @@ impl Module for TrayMod {
                 // drained below — only this task can reach the client.
                 let (request_tx, mut request_rx) = mpsc::channel(REQUEST_QUEUE);
 
+                // The popup's open state,`None` closed, `Some(dest)` for that item's menu.
+                let mut menu_open_dest: Option<String> = None;
+
                 let seeded = seed_events(
                     &client
                         .items()
@@ -1190,19 +1228,8 @@ impl Module for TrayMod {
                                     eprintln!("Failed to activate tray item: {err}");
                                 }
                                 if close_popup {
-                                    // Close-after-activate: toggle the tray
-                                    // popup closed (the same-`TypeId` branch in
-                                    // `Bar::update` ignores the dimension).
-                                    if sender
-                                        .send(tray_popup_toggle(Rectangle {
-                                            x: 0,
-                                            y: 0,
-                                            width: 0,
-                                            height: 0,
-                                        }))
-                                        .await
-                                        .is_err()
-                                    {
+                                    menu_open_dest = None;
+                                    if sender.send(tray_popup_close()).await.is_err() {
                                         return;
                                     }
                                 }
@@ -1212,6 +1239,15 @@ impl Module for TrayMod {
                                 menu_path,
                                 dimension,
                             }) => {
+                                let transition =
+                                    menu_popup_transition(menu_open_dest.as_deref(), &dest);
+                                menu_open_dest = match transition {
+                                    PopupTransition::Close => None,
+                                    PopupTransition::Open | PopupTransition::Switch => {
+                                        Some(dest.clone())
+                                    }
+                                };
+
                                 // Mark which item's menu the popup should
                                 // render …
                                 let dest_for_state = dest.clone();
@@ -1225,10 +1261,31 @@ impl Module for TrayMod {
                                 {
                                     return;
                                 }
-                                // … then toggle the popup window: closed →
-                                // open, open → close (see `tray_popup_toggle`).
-                                if sender.send(tray_popup_toggle(dimension)).await.is_err() {
-                                    return;
+                                match transition {
+                                    PopupTransition::Open => {
+                                        if sender.send(tray_popup_toggle(dimension)).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    PopupTransition::Close => {
+                                        if sender.send(tray_popup_close()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    PopupTransition::Switch => {
+                                        // Close-then-reopen across two updates
+                                        if sender.send(tray_popup_close()).await.is_err() {
+                                            return;
+                                        }
+                                        if sender
+                                            .send(tray_popup_toggle(dimension))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
                                 }
                                 // DBusMenu spec: ask the app to refresh the
                                 // layout before showing the root menu. The
@@ -1342,6 +1399,48 @@ mod tests {
             }
             other => panic!("expected a Popup message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tray_popup_close_targets_the_tray_module_with_a_zero_rectangle() {
+        // The close path (same-item toggle, close-after-activate) shares the
+        // zero-dimension close toggle; `main.rs` ignores its dimension.
+        match tray_popup_close() {
+            Message::Popup { type_id, dimension } => {
+                assert_eq!(type_id, TypeId::of::<TrayMod>());
+                assert_eq!(
+                    dimension,
+                    Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0
+                    }
+                );
+            }
+            other => panic!("expected a Popup message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn menu_popup_transition_classifies_open_close_switch() {
+        // Popup closed → the click opens it under the clicked item.
+        assert_eq!(menu_popup_transition(None, ":1.a"), PopupTransition::Open);
+        // The clicked item's menu is already open → the click closes it.
+        assert_eq!(
+            menu_popup_transition(Some(":1.a"), ":1.a"),
+            PopupTransition::Close
+        );
+        // A different item's menu is open → the click switches to it …
+        assert_eq!(
+            menu_popup_transition(Some(":1.a"), ":1.b"),
+            PopupTransition::Switch
+        );
+        // … whichever direction the pair goes.
+        assert_eq!(
+            menu_popup_transition(Some(":1.b"), ":1.a"),
+            PopupTransition::Switch
+        );
     }
 
     #[test]
