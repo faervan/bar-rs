@@ -712,13 +712,24 @@ fn tray_request_message(request: TrayRequest) -> Message {
     })
 }
 
+/// Sort key recovering connection order, `:1.10` will after `:1.2`
+fn bus_connection_order(dest: &str) -> (u64, &str) {
+    let connection = dest
+        .rsplit_once('.')
+        .and_then(|(_, connection)| connection.parse().ok())
+        .unwrap_or(u64::MAX);
+    (connection, dest)
+}
+
 /// Convert a client snapshot into the event sequence the module folds: one
 /// `Event::Add` per item, plus an `Event::Update(UpdateEvent::Menu)` for
 /// items that carry a DBusMenu tree (the snapshot pairs each item with its
 /// menu, which the live event stream delivers as `Menu` updates).
 fn seed_events(items: &BaseMap) -> Vec<Event> {
-    items
-        .iter()
+    let mut entries: Vec<_> = items.iter().collect();
+    entries.sort_by_key(|(dest, _)| bus_connection_order(dest));
+    entries
+        .into_iter()
         .flat_map(|(dest, (item, menu))| {
             let add = Event::Add(dest.clone(), Box::new(item.clone()));
             match menu {
@@ -1795,6 +1806,39 @@ mod tests {
         // Resyncing twice is a no-op beyond upserts: the list stays stable.
         tray.resync(&snapshot);
         assert_eq!(visible_ids(&tray), vec!["a2", "d"]);
+    }
+
+    #[test]
+    fn snapshot_seeds_land_in_connection_order_not_hash_order() {
+        let mut map = BaseMap::new();
+        for connection in [12, 2, 10, 1, 20, 3] {
+            map.insert(
+                format!(":1.{connection}"),
+                (status_notifier_item(&connection.to_string()), None),
+            );
+        }
+
+        let seeded: Vec<String> = seed_events(&map)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Add(dest, _) => Some(dest),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seeded,
+            vec![":1.1", ":1.2", ":1.3", ":1.10", ":1.12", ":1.20"]
+        );
+
+        // Lag resync folds the same snapshot: a pre-existing item keeps its
+        // position, the resynced ones append in connection order.
+        let mut tray = TrayMod::default();
+        tray.apply_event(Event::Add(
+            ":1.20".to_string(),
+            Box::new(status_notifier_item("20")),
+        ));
+        tray.resync(&map);
+        assert_eq!(visible_ids(&tray), vec!["20", "1", "2", "3", "10", "12"]);
     }
 
     #[test]
