@@ -40,6 +40,7 @@ pub struct MediaMod {
     ctrl_icons: PlayerCtrlIcons,
     max_length: usize,
     max_title_length: usize,
+    overlength_strategy: OverlengthStrategy,
     players: HashSet<String>,
     cover_width: f32,
 }
@@ -50,6 +51,22 @@ struct PlayerCtrlIcons {
     play: String,
     pause: String,
     next: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+enum OverlengthStrategy {
+    #[default]
+    #[serde(alias = "truncate")]
+    /// Truncate both title and artist.
+    AlwaysTruncate,
+    #[serde(alias = "hide_title")]
+    /// Truncate or hide the title if the max title length or max length are exceeded, truncate the
+    /// artist if the max length is still exceeded after hiding the title.
+    HideTitleThenTruncateArtist,
+    #[serde(alias = "hide_artist")]
+    /// Truncate or hide the artist if the max length is exceeded, truncate the title if the max
+    /// length is still exceeded after hiding the artist.
+    HideArtistThenTruncateTitle,
 }
 
 impl Default for MediaMod {
@@ -73,6 +90,7 @@ impl Default for MediaMod {
             },
             max_length: 28,
             max_title_length: 16,
+            overlength_strategy: OverlengthStrategy::default(),
             players: HashSet::from(["spotify".to_string(), "kew".to_string()]),
             cover_width: 260.,
         }
@@ -80,24 +98,89 @@ impl Default for MediaMod {
 }
 
 impl MediaMod {
+    fn truncate_title(&self, title: &mut String) {
+        if title.chars().count() > self.max_title_length {
+            *title = title
+                .chars()
+                .take(self.max_title_length.saturating_sub(3))
+                .collect::<String>()
+                .trim()
+                .to_string();
+            title.push_str("...");
+        }
+    }
+
+    fn truncate_artist(&self, title: &str, artist: &mut String) {
+        if title.chars().count() + artist.chars().count() + 3 > self.max_length {
+            *artist = artist
+                .chars()
+                .take(self.max_length.saturating_sub(title.chars().count() + 6))
+                .collect();
+            artist.truncate(artist.trim_end().len());
+            artist.push_str("...");
+        }
+    }
+
     fn get_active_trimmed(&self) -> Option<String> {
         self.track.as_ref().map(|track| {
             let mut title = track.title.clone();
             let mut artist = track.artist.clone();
             if self.is_overlength() {
-                if title.len() > self.max_title_length {
-                    title = title
-                        .chars()
-                        .take(self.max_title_length.saturating_sub(3))
-                        .collect();
-                    title.push_str("...");
-                }
-                if title.len() + artist.len() + 3 > self.max_length {
-                    artist = artist
-                        .chars()
-                        .take(self.max_length.saturating_sub(title.len() + 6))
-                        .collect();
-                    artist.push_str("...");
+                match self.overlength_strategy {
+                    OverlengthStrategy::AlwaysTruncate => {
+                        self.truncate_title(&mut title);
+                        self.truncate_artist(&title, &mut artist);
+                    }
+                    OverlengthStrategy::HideTitleThenTruncateArtist => {
+                        // Three for the binding (" - "), three for the dots ("...") and at least
+                        // one title character (coming from the equal).
+                        if self.max_length <= artist.chars().count() + 6 {
+                            if self.max_length < artist.chars().count() {
+                                artist = artist
+                                    .chars()
+                                    .take(self.max_length.saturating_sub(3))
+                                    .collect();
+                                artist.truncate(artist.trim_end().len());
+                                artist.push_str("...");
+                            }
+                            return artist;
+                        }
+
+                        if self.max_length < title.chars().count() + artist.chars().count() + 3 {
+                            title = title
+                                .chars()
+                                .take(self.max_length - artist.chars().count() - 6)
+                                .collect();
+                            title.truncate(title.trim_end().len());
+                            title.push_str("...");
+                        }
+                    }
+                    OverlengthStrategy::HideArtistThenTruncateTitle => {
+                        self.truncate_title(&mut title);
+
+                        // Three for the binding (" - "), three for the dots ("...") and at least
+                        // one artist character (coming from the equal).
+                        if self.max_length <= title.chars().count() + 6 {
+                            if self.max_length < title.chars().count() {
+                                title = title
+                                    .chars()
+                                    .take(self.max_length.saturating_sub(3))
+                                    .collect();
+                                title.truncate(title.trim_end().len());
+                                title.push_str("...");
+                            }
+                            return title;
+                        }
+
+                        if self.max_length < title.chars().count() + artist.chars().count() + 3 {
+                            artist = artist
+                                .chars()
+                                .take(self.max_length - title.chars().count() - 6)
+                                .collect();
+                            artist.truncate(artist.trim_end().len());
+                            artist.push_str("...");
+                        }
+                    }
                 }
             }
             match track.artist.is_empty() {
@@ -108,9 +191,9 @@ impl MediaMod {
     }
 
     fn is_overlength(&self) -> bool {
-        self.track
-            .as_ref()
-            .is_some_and(|t| t.title.len() + t.artist.len() + 3 > self.max_length)
+        self.track.as_ref().is_some_and(|t| {
+            t.title.chars().count() + t.artist.chars().count() + 3 > self.max_length
+        })
     }
 
     fn new_track(&mut self, track: TrackInfo) {
@@ -412,6 +495,15 @@ impl Module for MediaMod {
             .get("max_title_length")
             .and_then(|v| v.as_ref().and_then(|v| v.parse().ok()))
             .unwrap_or(default.max_title_length);
+        if let Some(v) = config
+            .get("overlength_strategy")
+            .map(|v| v.as_deref().unwrap_or_default())
+        {
+            match serde_json::from_str::<OverlengthStrategy>(&format!("\"{v}\"")) {
+                Ok(strat) => self.overlength_strategy = strat,
+                Err(e) => eprintln!("Failed to set overlength_strategy for media module: {e}"),
+            }
+        }
         self.players = config
             .get("players")
             .and_then(|v| {
@@ -545,5 +637,122 @@ impl Module for MediaMod {
                 }
             })
         }))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::OverlengthStrategy::*;
+    use super::*;
+
+    fn test_module(
+        strat: OverlengthStrategy,
+        max_length: usize,
+        max_title_length: usize,
+        title: impl ToString,
+        artist: impl ToString,
+    ) -> MediaMod {
+        MediaMod {
+            track: Some(TrackInfo {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: String::new(),
+                art_url: String::new(),
+                player: String::new(),
+                art_is_local: true,
+                length: 0.,
+                paused: false,
+            }),
+            max_length,
+            max_title_length,
+            overlength_strategy: strat,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_truncate() {
+        let media = test_module(AlwaysTruncate, 13, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("hello - world"));
+
+        let media = test_module(AlwaysTruncate, 12, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("hello - w..."));
+
+        let media = test_module(AlwaysTruncate, 12, 4, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("h... - world"));
+
+        let media = test_module(AlwaysTruncate, 11, 4, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("h... - w..."));
+    }
+
+    #[test]
+    fn test_hide_title() {
+        let media = test_module(HideTitleThenTruncateArtist, 13, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("hello - world"));
+
+        let media = test_module(HideTitleThenTruncateArtist, 12, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("h... - world"));
+
+        let media = test_module(HideTitleThenTruncateArtist, 11, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("world"));
+
+        let media = test_module(HideTitleThenTruncateArtist, 10, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("world"));
+
+        let media = test_module(HideTitleThenTruncateArtist, 5, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("world"));
+
+        let media = test_module(HideTitleThenTruncateArtist, 4, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("w..."));
+    }
+
+    #[test]
+    fn test_hide_artist() {
+        let media = test_module(HideArtistThenTruncateTitle, 13, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("hello - world"));
+
+        let media = test_module(HideArtistThenTruncateTitle, 12, 5, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("hello - w..."));
+
+        let media = test_module(HideArtistThenTruncateTitle, 12, 4, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("h... - world"));
+
+        let media = test_module(HideArtistThenTruncateTitle, 11, 4, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("h... - w..."));
+
+        let media = test_module(HideArtistThenTruncateTitle, 11, 3, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("... - world"));
+
+        let media = test_module(HideArtistThenTruncateTitle, 10, 4, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("h..."));
+
+        let media = test_module(HideArtistThenTruncateTitle, 10, 3, "hello", "world");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("... - w..."));
+
+        for i in 0..=9 {
+            let media = test_module(HideArtistThenTruncateTitle, i, 3, "hello", "world");
+            assert_eq!(media.get_active_trimmed().as_deref(), Some("..."));
+        }
+    }
+
+    #[test]
+    fn test_trim_whitespace() {
+        let media = test_module(AlwaysTruncate, 14, 10, "hello hello", "w");
+        assert_eq!(
+            media.get_active_trimmed().as_deref(),
+            Some("hello h... - w")
+        );
+
+        let media = test_module(AlwaysTruncate, 14, 9, "hello hello", "w");
+        assert_eq!(media.get_active_trimmed().as_deref(), Some("hello... - w"));
+    }
+
+    #[test]
+    fn test_title_len_on_no_overlength() {
+        let media = test_module(AlwaysTruncate, 15, 10, "hello hello", "w");
+        assert_eq!(
+            media.get_active_trimmed().as_deref(),
+            Some("hello hello - w")
+        );
     }
 }

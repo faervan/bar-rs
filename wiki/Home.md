@@ -34,6 +34,7 @@ key = value
 | usize | A positive integer of range 0 - a lot (depends on your architecture, but probably enough) | `0`, `100000` |
 | Value list | A list of values, separated by spaces. | `20 5 20` | 
 | Insets | A list of four values, representing all four directions (usually top, right, bottom, and right). If one value is provided, it is used for all four sides. If two values are provided, the first is used for top and bottom and the second for left and right. | `0 20 5 10`, `0`, `0 10` |
+| Enum | An enum is a value that must be exactly one of a fixed set of variants. The variants are explicitly stated. | A "bool" can be considered an enum: `true` would be the "yes" variant |
 
 ## General
 The general section contains three options:

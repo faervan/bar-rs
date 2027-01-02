@@ -10,6 +10,7 @@ You can override the default settings defined in [Module Styling](./Modules.md) 
 | icon | the icon to use | String |  |
 | max_length | The maximum character length to show | usize | 35 |
 | max_title_length | The maximum character length of the title part of the media. Only applies if `max_length` is reached and the media has an artist | usize | 20 |
+| overlength_strategy | What to do if the `max_length` or `max_title_length` limits are exceeded.<br>- `truncate`: Always truncate title and/or artist, ending in three dots ("..."). This will display the dots even when all of the text is truncated!<br>- `hide_artist`: Truncate or hide the artist, truncate the title only if the artist is hidden or `max_title_length` is reached.<br>- `hide_title`: Truncate or hide the title, truncate the artist only if the title is hidden. | Enum | truncate |
 | players | The media players to track. Run `playerctl metadata --all-players` to find the names of the currently active players. | Value list (String) | spotify, kew |
 
 ## Popup configuration
