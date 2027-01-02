@@ -19,7 +19,11 @@ busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher 
 # Inspect this id, and get SNIs
 busctl --user introspect :1.123 /StatusNotifierItem org.kde.StatusNotifierItem
 ```
-We can use `/scripts/list-sni.sh` to list all SNIs with their ids.
+We can use `/scripts/list-sni.sh` to list all SNIs with their ids.<br>
+Alternatively, this one liner can show us every SNI Id registered on `org.kde.StatusNotifierWatcher`:
+```sh
+for entry in $(busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems | grep -oE '"[^"]+"' | cut -d \" -f 2); do echo -e "\n${entry%%/*} - "/${entry#*/}"\nId: $(busctl --user get-property ${entry%%/*} "/${entry#*/}" org.kde.StatusNotifierItem Id | cut -d \" -f 2)\n"; done
+```
 
 `icon_map` overrides the `IconName` an app exports — useful when the app registers an icon name your theme doesn't carry (or one you'd rather not show), e.g. Spotify's `spotify-linux-32`:
 ```ini

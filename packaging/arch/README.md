@@ -1,8 +1,12 @@
 # Installing bar-rs on Arch Linux
 ## From pre-built package:
+Check the website: [crabbar.org](https://crabbar.org/)
+
+## Build it yourself
 ```sh
-wget https://crabbar.org/dist/bar-rs/arch/bar-rs-git-0.1.0.41.3beb386-1-x86_64.pkg.tar.zst
-sudo pacman -U bar-rs-git-0.1.0.41.3beb386-1-x86_64.pkg.tar.zst
+git clone https://github.com/faervan/bar-rs.git
+cd bar-rs/packaging/arch
+makepkg -si
 ```
 
 ## License
