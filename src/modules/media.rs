@@ -86,13 +86,16 @@ impl MediaMod {
             let mut artist = track.artist.clone();
             if self.is_overlength() {
                 if title.len() > self.max_title_length {
-                    title = title.chars().take(self.max_title_length - 3).collect();
+                    title = title
+                        .chars()
+                        .take(self.max_title_length.saturating_sub(3))
+                        .collect();
                     title.push_str("...");
                 }
                 if title.len() + artist.len() + 3 > self.max_length {
                     artist = artist
                         .chars()
-                        .take(self.max_length - title.len() - 6)
+                        .take(self.max_length.saturating_sub(title.len() + 6))
                         .collect();
                     artist.push_str("...");
                 }
